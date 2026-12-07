@@ -42,16 +42,25 @@ def _write_prompt(tmp_path: Path, name: str, body: str) -> Path:
 
 class TestPromptCommand:
     @pytest.mark.asyncio
-    async def test_launch_loads_prompt_and_returns_none(self, tmp_path: Path) -> None:
-        """A valid /prompt launches the prompt body as the turn content."""
+    async def test_launch_loads_prompt_as_expansion(self, tmp_path: Path) -> None:
+        """A valid /prompt expands into an agent turn carrying the prompt body."""
         _write_prompt(tmp_path, "my_prompt", "# My Prompt\n\nDo the thing.")
         ctx = _ctx(_loop(tmp_path), "/prompt my_prompt")
 
+        from nanobot.command.router import CommandExpansion
+
         result = await _router().dispatch(ctx)
 
-        assert result is None  # proceeds as an agent turn
-        assert ctx.msg.content == "# My Prompt\n\nDo the thing."
-        assert ctx.msg.metadata["prompt_launched"] == "my_prompt"
+        # Fork (YS): CommandExpansion (upstream /goal mechanism) replaces the
+        # old mutate-and-return-None pattern, which upstream 67742b288 turned
+        # into a dead end (registered command => turn ends without agent).
+        assert isinstance(result, CommandExpansion)
+        assert result.message.content == "# My Prompt\n\nDo the thing."
+        assert result.message.metadata["prompt_launched"] == "my_prompt"
+        assert result.message.metadata["original_command"] == "/prompt"
+        assert result.message.metadata["original_content"] == "/prompt my_prompt"
+        # Original ctx untouched (expansion semantics).
+        assert ctx.msg.content == "/prompt my_prompt"
 
     @pytest.mark.asyncio
     async def test_launch_appends_extra_text(self, tmp_path: Path) -> None:
@@ -60,9 +69,9 @@ class TestPromptCommand:
 
         result = await _router().dispatch(ctx)
 
-        assert result is None
-        assert ctx.msg.content == "# My Prompt\n\nextra words"
-        assert ctx.msg.metadata["prompt_launched"] == "my_prompt"
+        assert result is not None
+        assert result.message.content == "# My Prompt\n\nextra words"
+        assert result.message.metadata["prompt_launched"] == "my_prompt"
 
     @pytest.mark.asyncio
     async def test_missing_prompt_returns_error(self, tmp_path: Path) -> None:

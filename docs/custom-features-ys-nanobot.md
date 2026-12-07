@@ -1132,6 +1132,102 @@ turn-channel behaviour — fail-soft, never fail-loud).
 
 ---
 
+## Feature 8: Skill Launcher — `/skill <name> [instructions...]`
+
+**Status:** New on `ys-nanobot/improvements` (not yet upstream).
+
+### 8.1 Motivation & design
+
+Other agentic frameworks let a user invoke a skill directly as a command.
+This fork adds the same to nanobot's slash-command set while leaving the
+upstream ``/skill`` listing untouched:
+
+- ``/skill`` (bare) — upstream ``cmd_skill``: lists names + descriptions.
+- ``/skill <name> [instructions...]`` — launches the skill **as a normal
+  agent turn**. The command resolves ``name`` against the same loader
+  ``/skill`` lists (sources in loader order: project ``skills/``,
+  workspace ``skills/``, shared, plugin, builtin — the workspace skills
+  folder requested here plus everything else discoverable), verifies
+  requirements via ``get_skill_availability``, then expands the turn to
+  the message ``$<name> [instructions...]``.
+
+The expansion deliberately reuses the existing explicit-invocation path:
+``SkillsLoader.build_explicit_skill_runtime_context`` matches
+``$skill-name`` references in the *current user message*
+(``ContextBuilder.build_current_message`` → ``build_explicit_skill_context``)
+and injects the SKILL.md body as an ``[Active Skills]`` runtime-context
+block for that turn only. Typing ``/skill weather tomorrow`` is therefore
+behaviourally identical to typing ``$weather tomorrow`` manually — no
+duplicated loading logic.
+
+### 8.2 Mechanism: `CommandExpansion`, not mutation
+
+The handler returns ``CommandExpansion(message=replace(ctx.msg, content="…",
+metadata={original_command, original_content, skill_launched}))`` — the
+upstream ``/goal`` mechanism (``nanobot/goal/command.py``). Bookkeeping
+(``AgentLoop._prepare_command_expansion``) persists the **original**
+``/skill …`` line to session history (``_command=True``), swaps
+``ctx.msg`` to the expanded message, and the turn proceeds through the
+normal build/run/save stages. ``command_text()`` hides the expansion from
+re-dispatch via ``original_command``.
+
+Why not the fork's older ``/prompt`` pattern (mutate ``ctx.msg``, return
+``None``)? Because upstream commit ``67742b288`` (2026-10-12, PR #6170)
+made ``_dispatch_command`` return ``command_matched=True`` whenever the
+raw text was a registered command — so a ``None`` result **ends the turn
+with no agent execution**. ``/prompt`` (F5) was silently broken by that
+merge (its router-level tests kept passing because they never simulate
+the loop stage) and is converted to ``CommandExpansion`` in the same
+commit as this feature.
+
+### 8.3 Integration points
+
+| File | Change |
+| --- | --- |
+| `nanobot/command/skill_cmds.py` | New: `cmd_skill_launch` (fork-owned). |
+| `nanobot/command/builtin.py` | `register_core_commands`: `router.prefix("/skill ", cmd_skill_launch)` + a fork-extended spec (`arg_hint`, `lifecycle="agent_turn_with_args"`, `accepts_args=True`) re-registered via `add_spec` (idempotent replacement of the bare-`/skill` spec; `/help` and palette advertise the argument form). Exact `/skill` stays `cmd_skill`. |
+| `nanobot/command/prompt_cmds.py` | F5 `/prompt` converted to `CommandExpansion` (bug fix; metadata contract `prompt_launched`/`prompt_truncated` preserved). |
+
+**WebUI note (deliberate, unresolved-by-design):** upstream ships
+`CHAT_UI_COMMAND_REPLACEMENTS = {"/skill": "$"}` — the browser WebUI
+*rejects* `/skill …` submits and tells the user to type `$name`. That
+table also hides `/skill` from the WebUI palette and `/help` there
+(`builtin_command_palette`, `cmd_help`, `inbound_commands`). This fork
+leaves it in place: it predates F8 and its removal changes upstream
+WebUI contract tests. The native TUI (no `webui: true` metadata) and all
+other channels get the new command. If you want it in the browser too,
+drop the `"/skill"` entry from the dict in `nanobot/command/builtin.py:43`
+(single line, grep for `CHAT_UI` before each merge to see if upstream
+moved it).
+
+### 8.4 Locale / palette
+
+The extended spec reuses the existing `palette.skill.title/description`
+keys (present in all 11 languages upstream ships in
+`nanobot/command/locales/palette.json`), so
+`test_shipped_commands_have_complete_copy` needs no new entries.
+
+### 8.5 Verification
+
+```bash
+pytest tests/command/test_skill_launch.py -q      # 7 tests (fork-owned)
+pytest tests/command/test_prompt_commands.py -q   # updated for CommandExpansion
+pytest tests/command/ -q                          # full command suite green
+```
+
+Manual (native TUI, restart the gateway first — stale processes keep old
+code):
+
+1. `/skill` → listing (unchanged upstream output).
+2. `/skill <workspace-skill> do the thing` → the turn runs; the model
+   receives the SKILL.md body as `[Active Skills]` plus the instructions;
+   history shows your original `/skill …` line, not the expansion.
+3. `/skill nonexistent` → ``No skill named …`` text reply.
+4. `/prompt <name>` → now actually launches an agent turn (F5 regression
+   fix; pre-F8 it replied with the turn ending silently).
+
+---
+
 ## 5. Step-by-Step Merge Procedure (from `main`)
 
 Run this exact sequence every time. It is designed so that even a chaotic

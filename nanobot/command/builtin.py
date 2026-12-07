@@ -604,6 +604,24 @@ def register_core_commands(router: CommandRouter) -> None:
     router.prefix("/prompt ", cmd_prompt)
     router.exact("/prompt", cmd_prompt)
     router.exact("/prompt-list", cmd_prompt_list)
+    # Fork (YS) F8: /skill <name> [instructions...] launches a workspace
+    # skill as an agent turn (bare /skill keeps the upstream listing view).
+    # The prefix handler is registered manually because it differs from the
+    # exact handler; the spec is replaced so /help advertises the argument.
+    from dataclasses import replace as _dc_replace
+
+    from nanobot.command.skill_cmds import cmd_skill_launch
+
+    _skill_spec = next(
+        spec for spec, _ in _CORE_BINDINGS if spec.command == "/skill"
+    )
+    router.add_spec(_dc_replace(
+        _skill_spec,
+        arg_hint="<name> [instructions...]",
+        lifecycle="agent_turn_with_args",
+        accepts_args=True,
+    ))
+    router.prefix("/skill ", cmd_skill_launch)
     # Session-handler command (lazy import to avoid circular dependencies)
     from nanobot.command.handler_cmds import cmd_handler
 

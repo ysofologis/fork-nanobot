@@ -9,11 +9,12 @@ trailing user text) into the agent turn.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from nanobot.bus.events import OutboundMessage
-from nanobot.command.router import CommandContext
+from nanobot.command.router import CommandContext, CommandExpansion
 from nanobot.utils.workspace_prompts import (
     WORKSPACE_PROMPT_MAX_CHARS,
     load_workspace_prompt_override,
@@ -73,12 +74,13 @@ def _text_reply(
     )
 
 
-async def cmd_prompt(ctx: CommandContext) -> OutboundMessage | None:
+async def cmd_prompt(ctx: CommandContext) -> OutboundMessage | CommandExpansion:
     """``/prompt <name> [extra...]`` — launch a saved prompt as an agent turn.
 
-    Loads ``{workspace}/prompts/<name>.md`` and replaces the inbound message
-    content with the prompt body plus any trailing text after the prompt name.
-    Returns ``None`` so the normal agent turn proceeds with the loaded prompt.
+    Loads ``{workspace}/prompts/<name>.md`` and expands the inbound message
+    into a normal agent turn whose content is the prompt body plus any
+    trailing text after the prompt name (``CommandExpansion``, mirroring
+    upstream's ``/goal``). Fork (YS) F5.
     """
     workspace = _workspace(ctx)
     if workspace is None:
@@ -112,27 +114,34 @@ async def cmd_prompt(ctx: CommandContext) -> OutboundMessage | None:
             "Use `/prompt-list` to see the available prompts.",
         )
 
-    if original_chars > WORKSPACE_PROMPT_MAX_CHARS:
-        # load_workspace_prompt_override truncates; surface that in metadata so
-        # callers can react if needed.  The turn still proceeds with the
-        # truncated prompt.
-        ctx.msg.metadata = {
-            **dict(ctx.msg.metadata or {}),
-            "prompt_launched": name,
-            "prompt_truncated": True,
-        }
-    else:
-        ctx.msg.metadata = {
-            **dict(ctx.msg.metadata or {}),
-            "prompt_launched": name,
-        }
+    # load_workspace_prompt_override truncates oversized prompts; surface
+    # that in the expansion metadata so callers can react if needed. The
+    # turn still proceeds with the truncated prompt.
+    truncated = original_chars > WORKSPACE_PROMPT_MAX_CHARS
 
     if extra:
-        ctx.msg.content = f"{prompt_text}\n\n{extra}"
+        expanded_content = f"{prompt_text}\n\n{extra}"
     else:
-        ctx.msg.content = prompt_text
+        expanded_content = prompt_text
 
-    return None
+    # Fork (YS): expand into the agent turn the same way upstream's /goal
+    # does (CommandExpansion). The pre-Oct-12 pattern of mutating
+    # ``ctx.msg`` and returning ``None`` was silently killed by upstream
+    # 67742b288: ``_dispatch_command`` now ends the turn whenever a
+    # registered command matched, so the agent never runs.
+    return CommandExpansion(
+        message=replace(
+            ctx.msg,
+            content=expanded_content,
+            metadata={
+                **dict(ctx.msg.metadata or {}),
+                "original_command": "/prompt",
+                "original_content": ctx.msg.content,
+                "prompt_launched": name,
+                **({"prompt_truncated": True} if truncated else {}),
+            },
+        )
+    )
 
 
 async def cmd_prompt_list(ctx: CommandContext) -> OutboundMessage:
