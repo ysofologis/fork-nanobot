@@ -5,6 +5,7 @@
 .env
 .web
 .orion
+.nanobot/
 
 # Desktop app generated artifacts
 desktop/build/
