@@ -142,12 +142,28 @@ async def cmd_status(ctx: CommandContext) -> OutboundMessage:
                 workspace = getattr(context, "workspace", None) if context else None
             if workspace is not None:
                 from nanobot.session.pack_manager import PackManager
+                # pack_key.channel is the logical channel for both key forms
+                # (parse_session_key normalises websocket: transport keys).
+                logical_channel = pack_key.channel
                 meta = PackManager(workspace).get_pack(pack_key.session_name)
                 parts.append("📦 Session Pack")
                 parts.append(f"  • Key:        `{ctx.key}`")
-                parts.append(f"  • Channel:    `{pack_key.channel or '(none)'}`")
+                parts.append(f"  • Channel:    `{logical_channel or '(none)'}`")
                 parts.append(f"  • Topic:      `{pack_key.session_name}`")
                 parts.append(f"  • Package #:  {pack_key.index}")
+                if logical_channel:
+                    prompt_file = f"channel_{logical_channel}.md"
+                    prompt_path = workspace / "prompts" / "system_prompts" / prompt_file
+                    loaded = prompt_path.is_file() and bool(
+                        prompt_path.read_text(encoding="utf-8").strip()
+                    )
+                    parts.append(
+                        f"  • Prompt:     `{prompt_file}`"
+                        f" ({'loaded' if loaded else 'missing'})"
+                    )
+                title = (session.metadata or {}).get("title")
+                if isinstance(title, str) and title:
+                    parts.append(f"  • Title:      `{title}`")
                 if meta:
                     parts.append(
                         f"  • Sessions:   {meta.get('session_count', 0)} in pack"
@@ -247,7 +263,13 @@ async def cmd_model(ctx: CommandContext) -> OutboundMessage:
             parts = [line("model.invalid", error=_command_error_message(exc)), available, line("model.hint")]
         else:
             parts = [line("model.current", model=runtime.model), line("model.preset", preset=runtime.model_preset or "default"), available]
-            channel_name = ctx.key.split(":", 1)[0] if ":" in ctx.key else ""
+            # Fork (YS): for WebUI transport pack keys (websocket:<channel>:...)
+            # show the logical channel, not the transport prefix.
+            from nanobot.session.pack import prompt_channel_for_key
+            channel_name = (
+                prompt_channel_for_key(ctx.key)
+                or (ctx.key.split(":", 1)[0] if ":" in ctx.key else "")
+            )
             if channel_name:
                 parts.insert(1, f"- Channel: `{channel_name}`")
     else:

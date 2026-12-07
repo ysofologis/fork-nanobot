@@ -1113,6 +1113,15 @@ Implementation points (all fork-owned code paths):
    auto-naming works normally for ordinary chats.
 5. ``nanobot/command/handler_grammar.py`` — ``hr_review`` added to
    ``KNOWN_CHANNELS``.
+6. ``/status`` pack section — because ``parse_session_key`` normalises
+   transport keys, the block renders identically for both forms: Channel
+   shows the **logical** channel (``hr_review``, not ``websocket``), plus
+   two new lines: ``Prompt: channel_<logical>.md (loaded|missing)`` — the
+   F1 file state — and ``Title:`` when the session metadata carries one
+   (which §7.10.4 seeds automatically for pack keys). ``/model``'s fork
+   channel line likewise prefers ``prompt_channel_for_key`` over the raw
+   ``split(":")`` prefix. Verified by
+   ``tests/command/test_status_pack_section.py``.
 
 **Merge-risk notes:** point 4 edits ``Session.__post_init__`` in
 ``manager.py`` (upstream-active file; the fork diff there is small —
