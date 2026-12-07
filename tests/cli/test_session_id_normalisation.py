@@ -67,9 +67,11 @@ def test_hook_present_in_agent_body():
     # WebUI form normalises to canonical.
     ("websocket:assistant:qna:01", "assistant:qna#01"),
     ("websocket:engineer:jobs:01", "engineer:jobs#01"),
+    ("websocket:hr_review:aambience:01", "hr_review:aambience#01"),
     # Canonical form passes through unchanged.
     ("assistant:qna#01", "assistant:qna#01"),
     ("engineer:jobs#01", "engineer:jobs#01"),
+    ("hr_review:aambience#01", "hr_review:aambience#01"),
     # Long names with multiple separators
     ("websocket:cli:any_2026-05-24:04", "cli:any_2026-05-24#04"),
     # Classic-prompt default key unchanged.

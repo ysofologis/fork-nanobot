@@ -115,6 +115,16 @@ class Session:
     def __post_init__(self) -> None:
         if not isinstance(cast(object, self.metadata), dict):
             self.metadata = {}
+        # Fork (YS): seed the sidebar title from pack-format session keys so
+        # ``websocket:hr_review:aambience:01`` and ``hr_review:aambience#01``
+        # both present as ``aambience`` before any LLM/WebUI auto-naming runs
+        # (which can still rename the chat afterwards). Non-pack keys
+        # (websocket:chat1, cli:direct, plain names) are untouched.
+        if "title" not in self.metadata:
+            from nanobot.session.pack import title_for_key
+            pack_title = title_for_key(self.key)
+            if pack_title:
+                self.metadata["title"] = pack_title
         if not isinstance(cast(object, self.provider_state), ProviderConversationState):
             self.provider_state = None
         # An out-of-range offset (corrupt metadata) would hide all history; reset it.

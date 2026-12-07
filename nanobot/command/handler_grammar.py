@@ -25,7 +25,7 @@ from dataclasses import dataclass
 # rejects unknown channels so typos don't silently create new ones).
 KNOWN_CHANNELS: frozenset[str] = frozenset({
     "assistant", "any", "office", "cli", "local", "think", "work",
-    "life", "main", "engineer", "hr", "rnd", "bus", "logger",
+    "life", "main", "engineer", "hr", "hr_review", "rnd", "bus", "logger",
     "doctor", "interagent", "websocket",
 })
 

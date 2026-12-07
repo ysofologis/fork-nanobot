@@ -621,6 +621,7 @@ class AgentLoop:
         channel: str | None = None,
         session_summary: SessionSummary | None = None,
         workspace: Path | None = None,
+        session_key: str | None = None,
     ) -> list[dict[str, Any]]:
         return self.context.build_transcript(
             TranscriptInput(history=history, current_message=current_message, session_summary=session_summary),
@@ -628,6 +629,7 @@ class AgentLoop:
             workspace=workspace,
             has_cron=self.tools.has("cron"),
             mcp_servers=mcp_server_directory(tool_view(self.tools)),
+            session_key=session_key,
         )
 
     def register_runtime_context_provider(
@@ -1163,6 +1165,7 @@ class AgentLoop:
                 include_memory=include_memory,
                 has_cron=has_cron,
                 mcp_servers=mcp_server_directory(effective_tools),
+                session_key=active_session_key,
             )
             if initial_message is not None and turn_continuation.internal_continuation_inbound(initial_message.metadata):
                 build_transcript = transcript_builder

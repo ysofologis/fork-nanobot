@@ -1066,6 +1066,61 @@ if no canonical row exists, the session is created on first save).
   followed by ``nanobot agent -s assistant:qna#01 --no-tui`` should both
   load the same session and resume from the same checkpoint.
 
+### 7.10 Transport-key session identity (native TUI pack sessions)
+
+§7.8 normalises the *input* to the classic branch, but a native TUI session
+*runs and persists* under the transport key ``websocket:<channel>:<name>[:NN]``
+with turn-level ``channel="websocket"``. Before this section, the fork
+features keyed on the channel saw ``websocket`` for such sessions:
+
+- F1 loaded ``channel_websocket.md`` instead of ``channel_<logical>.md``
+  (the file never exists, so no channel prompt at all).
+- ``parse_session_key`` raised ``Invalid session key`` for the transport
+  form, so /pack status/summary paths did not recognise the session.
+- Sidebar titles came only from upstream LLM/WebUI auto-naming.
+
+The contract now (verified by ``tests/session/test_transport_pack_keys.py``):
+
+```
+websocket:hr_review:aambience:01  ≡  hr_review:aambience#01
+  channel = hr_review   name = aambience   pack = 01
+  system prompt file = prompts/system_prompts/channel_hr_review.md
+  seeded title       = aambience
+```
+
+Implementation points (all fork-owned code paths):
+
+1. ``nanobot/session/pack.py`` — ``_WS_TRANSPORT_RE`` (mirrors
+   ``handler_grammar``; ``session/`` must not import ``command/``), plus
+   ``normalise_transport_key()``, ``prompt_channel_for_key()``,
+   ``title_for_key()``. ``parse_session_key``/``has_pack_index`` fall back
+   to the normalised form; two-part keys (``websocket:chat1``) keep their
+   old behaviour untouched.
+2. ``nanobot/agent/context.py`` — ``build_system_prompt`` /
+   ``build_transcript`` / ``build_messages`` accept ``session_key``; the
+   F1 prompt lookup prefers ``prompt_channel_for_key(session_key)``.
+   The *turn* channel is NOT rewritten: reply-format routing
+   (``_get_identity``/``reply_format_for``) still receives ``websocket``.
+3. ``nanobot/agent/loop.py`` passes ``active_session_key`` to the turn
+   transcript builder; ``_build_compaction_messages`` forwards
+   ``session_key``. ``nanobot/agent/memory.py`` (archive replay + token
+   probe) passes ``session.key``.
+4. ``nanobot/session/manager.py`` — ``Session.__post_init__`` seeds
+   ``metadata["title"]`` from ``title_for_key(self.key)`` **only when no
+   title is set**. Existing sessions (loaded from SQLite with a title) are
+   untouched; the agent can still rename the chat, and non-pack keys
+   (``websocket:chat1``, ``cli:direct``) get no seed so upstream
+   auto-naming works normally for ordinary chats.
+5. ``nanobot/command/handler_grammar.py`` — ``hr_review`` added to
+   ``KNOWN_CHANNELS``.
+
+**Merge-risk notes:** point 4 edits ``Session.__post_init__`` in
+``manager.py`` (upstream-active file; the fork diff there is small —
+resolve by keeping both, the seed block is self-contained). Points 1–3 and
+5 touch fork-owned code or fork-added kwargs (default ``None``, so any
+upstream call site that doesn't pass ``session_key`` simply keeps the
+turn-channel behaviour — fail-soft, never fail-loud).
+
 ---
 
 ## 5. Step-by-Step Merge Procedure (from `main`)

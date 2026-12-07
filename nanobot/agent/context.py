@@ -114,13 +114,22 @@ class ContextBuilder:
         include_memory: bool = True,
         has_cron: bool = True,
         mcp_servers: tuple[MCPServerInfo, ...] = (),
+        session_key: str | None = None,
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills."""
         root = workspace or self.skills.project_workspace
         parts = [self._get_identity(channel=channel, workspace=root, include_memory=include_memory)]
 
-        # Channel-specific prompt loaded before AGENTS.md et al.
-        channel_prompt = self._load_channel_prompt(channel, root)
+        # Channel-specific prompt loaded before AGENTS.md et al. Fork (YS):
+        # WebUI transport keys (``websocket:<channel>:<name>[:NN]``) carry the
+        # logical channel inside the key while the turn channel is the
+        # ``websocket`` transport; prefer the key-derived channel for the
+        # prompt lookup only (reply-format routing keeps the turn channel).
+        prompt_channel = channel
+        if session_key:
+            from nanobot.session.pack import prompt_channel_for_key
+            prompt_channel = prompt_channel_for_key(session_key) or channel
+        channel_prompt = self._load_channel_prompt(prompt_channel, root)
         if channel_prompt:
             parts.append(channel_prompt)
 
@@ -265,6 +274,7 @@ class ContextBuilder:
         workspace: Path | None = None,
         include_memory: bool = True,
         has_cron: bool = True,
+        session_key: str | None = None,
     ) -> list[dict[str, Any]]:
         """Compatibility wrapper for callers that need merged adjacent roles."""
         messages = self.build_transcript(
@@ -280,6 +290,7 @@ class ContextBuilder:
             workspace=workspace,
             include_memory=include_memory,
             has_cron=has_cron,
+            session_key=session_key,
         )
         if current_message is None:
             return messages
@@ -308,6 +319,7 @@ class ContextBuilder:
         include_memory: bool = True,
         has_cron: bool = True,
         mcp_servers: tuple[MCPServerInfo, ...] = (),
+        session_key: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build a model transcript while preserving the fresh-turn boundary."""
         root = workspace or self.skills.project_workspace
@@ -320,6 +332,7 @@ class ContextBuilder:
                     include_memory=include_memory,
                     has_cron=has_cron,
                     mcp_servers=mcp_servers,
+                    session_key=session_key,
                 )
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},
