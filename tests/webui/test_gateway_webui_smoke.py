@@ -491,7 +491,11 @@ async def test_gateway_webui_bootstrap_message_and_thread_hydration(tmp_path: Pa
             assert "Commandes nanobot" in help_reply["text"]
             assert help_reply["side_channel"] is True
             assert "/model [preset]" in help_reply["text"] and "/dream-prompt [init]" in help_reply["text"]
-            assert not any(row.startswith("/skill ") for row in help_reply["text"].splitlines())
+            # Fork (YS) F8: /skill is a first-class launch command on every
+            # channel (CHAT_UI_COMMAND_REPLACEMENTS emptied); the native TUI
+            # client sends webui:true, so keeping the upstream rejection map
+            # would break skill launching in the TUI. Help now advertises it.
+            assert any(row.startswith("/skill ") for row in help_reply["text"].splitlines())
             assert help_reply["render_as"] == "text"
             await _recv_until(ws, "turn_end")
 

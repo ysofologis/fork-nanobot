@@ -248,3 +248,44 @@ def test_delete_webui_skill_restores_directory_when_config_save_fails(
     assert (directory / "SKILL.md").is_file()
     assert config.agents.defaults.disabled_skills == ["custom-skill"]
     assert disabled == {"custom-skill"}
+
+
+# --- Fork (YS) F8: skills as slash-palette entries ---------------------------
+
+
+def test_skill_command_entries_shape_and_filters(tmp_path: Path) -> None:
+    from nanobot.webui.skills_api import skill_command_entries
+
+    _write_skill(tmp_path, "weather")
+    _write_skill(tmp_path, "hidden")
+    _write_skill(
+        tmp_path, "broken",
+        metadata="metadata: {nanobot: {requires: {bins: [definitely-not-a-real-binary-xyz]}}}\n",
+    )
+    entries = skill_command_entries(tmp_path, disabled_skills={"hidden"})
+    by_command = {entry["command"]: entry for entry in entries}
+
+    weather = by_command["/skill weather"]
+    assert weather["title"] == "weather"
+    assert weather["description"] == "weather description."
+    assert weather["lifecycle"] == "agent_turn_with_args"
+    assert weather["accepts_args"] is True
+    assert weather["icon"] == "wrench"
+    # Disabled and requirement-unmet skills never appear.
+    assert "/skill hidden" not in by_command
+    assert "/skill broken" not in by_command
+
+
+def test_skill_command_entries_match_palette_dispatch(tmp_path: Path) -> None:
+    """Every palette entry routes to the /skill prefix handler."""
+    from nanobot.command.builtin import register_core_commands
+    from nanobot.command.router import CommandRouter
+    from nanobot.webui.skills_api import skill_command_entries
+
+    _write_skill(tmp_path, "weather")
+    entry = next(
+        item for item in skill_command_entries(tmp_path) if item["command"] == "/skill weather"
+    )
+    router = CommandRouter()
+    register_core_commands(router)
+    assert router.is_dispatchable_command(entry["command"]) is True

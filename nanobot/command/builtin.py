@@ -40,7 +40,13 @@ if TYPE_CHECKING:
 _RESTART_ACK_TIMEOUT_S = 10.0
 USER_SHELL_COMMAND = "/__shell"
 # Both graphical and terminal chat composers provide the $ skill picker.
-CHAT_UI_COMMAND_REPLACEMENTS = {"/skill": "$"}
+# Fork (YS) F8: upstream mapped ``{"/skill": "$"}`` — the browser WebUI
+# rejected ``/skill`` submits (directing users to ``$name``) and hid the
+# command from the palette and /help. The native TUI client also tags its
+# messages ``webui: true``, so that table silently rejected F8's launcher
+# there too. The map is kept (upstream imports it) but emptied: /skill is
+# a first-class command on every channel now.
+CHAT_UI_COMMAND_REPLACEMENTS: dict[str, str] = {}
 
 
 async def cmd_stop(ctx: CommandContext) -> OutboundMessage:

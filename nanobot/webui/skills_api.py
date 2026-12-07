@@ -40,6 +40,37 @@ def webui_skills_payload(
         }
 
 
+def skill_command_entries(
+    workspace_path: Path,
+    *,
+    disabled_skills: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fork (YS) F8: slash-palette entries that launch each skill.
+
+    Mirrors the ``BuiltinCommandSpec.as_dict()`` shape consumed by
+    ``/api/commands`` so native TUI and WebUI palettes show ``/skill <name>``
+    for every available, enabled skill. Only skills with met requirements
+    are offered (matching the ``$``-menu filter); submitting an entry hits
+    the ``/skill `` prefix handler (``nanobot.command.skill_cmds``).
+    """
+    loader = SkillsLoader(workspace_path, installed_only=True)
+    disabled = disabled_skills or set()
+    with loader.snapshot():
+        return [
+            {
+                "command": f"/skill {entry['name']}",
+                "title": entry["name"],
+                "description": loader.get_skill_description(entry["name"]),
+                "icon": "wrench",
+                "arg_hint": "[instructions...]",
+                "lifecycle": "agent_turn_with_args",
+                "accepts_args": True,
+            }
+            for entry in sorted(loader.list_skills(filter_unavailable=True), key=lambda e: e["name"])
+            if entry["name"] not in disabled
+        ]
+
+
 def webui_skill_detail_payload(
     workspace_path: Path,
     name: str,

@@ -117,6 +117,7 @@ from nanobot.webui.skills_api import (
     SkillManagementError,
     delete_webui_skill,
     set_webui_skill_enabled,
+    skill_command_entries,
     webui_skill_detail_payload,
     webui_skills_payload,
 )
@@ -1457,8 +1458,22 @@ class GatewayHTTPHandler:
     def _handle_commands(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
+        # Fork (YS) F8: after the built-in commands, offer one palette entry
+        # per installed skill ("/skill <name>") so pressing "/" in the TUI
+        # or WebUI shows workspace skills as launchable commands.
+        commands = builtin_command_palette()
+        try:
+            commands = [
+                *commands,
+                *skill_command_entries(
+                    self.skills_workspace_path,
+                    disabled_skills=set(self.disabled_skills),
+                ),
+            ]
+        except Exception:
+            self._log.exception("skill command palette entries failed; listing built-ins only")
         return _http_json_response(
-            {"commands": builtin_command_palette()},
+            {"commands": commands},
             accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
         )
 

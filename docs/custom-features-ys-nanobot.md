@@ -1185,20 +1185,21 @@ commit as this feature.
 | File | Change |
 | --- | --- |
 | `nanobot/command/skill_cmds.py` | New: `cmd_skill_launch` (fork-owned). |
-| `nanobot/command/builtin.py` | `register_core_commands`: `router.prefix("/skill ", cmd_skill_launch)` + a fork-extended spec (`arg_hint`, `lifecycle="agent_turn_with_args"`, `accepts_args=True`) re-registered via `add_spec` (idempotent replacement of the bare-`/skill` spec; `/help` and palette advertise the argument form). Exact `/skill` stays `cmd_skill`. |
+| `nanobot/command/builtin.py` | `register_core_commands`: `router.prefix("/skill ", cmd_skill_launch)` + a fork-extended spec (`arg_hint`, `lifecycle="agent_turn_with_args"`, `accepts_args=True`) re-registered via `add_spec` (idempotent replacement of the bare-`/skill` spec; `/help` and palette advertise the argument form). Exact `/skill` stays `cmd_skill`. **`CHAT_UI_COMMAND_REPLACEMENTS` emptied** (was `{"/skill": "$"}`): the browser rejection hid `/skill` from WebUI palette/help AND — because the native TUI client also tags messages `webui: true` (`tui/src/client/nanobot-client.ts`) — rejected every `/skill` submit there. The dict itself stays (upstream imports it in `ws_http.py`/`inbound_commands.py`; empty map ⇒ no-op). |
+| `nanobot/webui/skills_api.py` | New `skill_command_entries(workspace, disabled_skills=…)`: one `/api/commands`-shaped palette entry (`/skill <name>`, `agent_turn_with_args`, `accepts_args`) per installed, enabled, requirements-met skill (loader order via `installed_only=True` — same set as the `$` menu). |
+| `nanobot/webui/ws_http.py` | `_handle_commands` appends those entries after the built-ins (fail-soft: on loader error, built-ins only). This is what the TUI `/`-palette consumes (`fetchSlashCommands` → `CommandMenu.setCommands`); Tab/Enter completion inserts `/skill <name> ` because `accepts_args` is true. No TUI-side changes needed: the lifecycle value is in the client whitelist and the command string is matched by its first token against the registered `/skill` prefix. |
+| `tests/webui/test_gateway_webui_smoke.py` | One upstream-pinned assertion inverted (fork-owned change): WebUI `/help` must now *list* `/skill …` rows instead of hiding them. |
 | `nanobot/command/prompt_cmds.py` | F5 `/prompt` converted to `CommandExpansion` (bug fix; metadata contract `prompt_launched`/`prompt_truncated` preserved). |
 
-**WebUI note (deliberate, unresolved-by-design):** upstream ships
-`CHAT_UI_COMMAND_REPLACEMENTS = {"/skill": "$"}` — the browser WebUI
-*rejects* `/skill …` submits and tells the user to type `$name`. That
-table also hides `/skill` from the WebUI palette and `/help` there
-(`builtin_command_palette`, `cmd_help`, `inbound_commands`). This fork
-leaves it in place: it predates F8 and its removal changes upstream
-WebUI contract tests. The native TUI (no `webui: true` metadata) and all
-other channels get the new command. If you want it in the browser too,
-drop the `"/skill"` entry from the dict in `nanobot/command/builtin.py:43`
-(single line, grep for `CHAT_UI` before each merge to see if upstream
-moved it).
+**Channels:** `/skill <name>` works in the native TUI, WebUI, and every
+text channel now. WebUI ingress (`inbound_commands.py`) no longer rejects
+`/skill` because the replacement map is empty (§8.3).
+
+**Merge risk note:** upstream may re-add keys to
+`CHAT_UI_COMMAND_REPLACEMENTS` (it owns the dict and its tests). Before
+each merge, `git log -S CHAT_UI_COMMAND_REPLACEMENTS -- nanobot/command/builtin.py`
+and re-diff; the smoke-test assertion is the tripwire that catches
+upstream re-hiding `/skill`.
 
 ### 8.4 Locale / palette
 
@@ -1212,13 +1213,18 @@ keys (present in all 11 languages upstream ships in
 ```bash
 pytest tests/command/test_skill_launch.py -q      # 7 tests (fork-owned)
 pytest tests/command/test_prompt_commands.py -q   # updated for CommandExpansion
+pytest tests/webui/test_skills_api.py -q          # +2: palette entry shape/dispatch
+pytest tests/webui/test_gateway_webui_smoke.py -q # WebUI /help now lists /skill
 pytest tests/command/ -q                          # full command suite green
 ```
 
 Manual (native TUI, restart the gateway first — stale processes keep old
 code):
 
-1. `/skill` → listing (unchanged upstream output).
+1. Type `/` at line start → palette now lists every installed skill as
+   `/skill <name>` alongside the built-in commands (Tab completes with a
+   trailing space so you can type instructions).
+2. `/skill` (alone) → listing (unchanged upstream output).
 2. `/skill <workspace-skill> do the thing` → the turn runs; the model
    receives the SKILL.md body as `[Active Skills]` plus the instructions;
    history shows your original `/skill …` line, not the expansion.
