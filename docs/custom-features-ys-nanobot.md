@@ -849,7 +849,7 @@ If a future upstream change reintroduces a slow per-turn write path
 (e.g. a separate compaction flush), Feature 6 could be reborn with the
 same motivation but targeting `_execute` instead of `sessions.save`.
 
-### 6.7 No-op compatibility shim (added 2026-10-20)
+### 6.7 No-op compatibility shim — FINALLY RETIRED (cycle #22, 2026-12-07)
 
 During the cycle #17 repair pass we discovered that the cleanup commit had
 left seven upstream-authored tests calling the removed helper. Deleting
@@ -860,6 +860,13 @@ no-op async method on `AgentLoop`. `await self.sessions.state.finish_turn()`
 in the current SQLite-backed `_persist_turn` is already synchronous, so
 there is no save queue to drain — `await_pending_session_saves()` simply
 returns.
+
+**Cycle #22:** upstream itself removed the last callers — the v0.5.0-era
+rewrites of `tests/agent/test_loop_save_turn.py` and
+`tests/command/test_compact_command.py` no longer reference the helper.
+Per the playbook note below, the shim was dropped and upstream's test
+renames now carry the regression suite. `AgentLoop.await_pending_session_saves`
+is gone; Feature 6 is fully closed.
 
 **Merge playbook update:** if upstream ever deletes the symbol itself
 (e.g. renames the test boundary helper to something else), update the
