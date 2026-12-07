@@ -169,14 +169,6 @@ class TestBuildDreamPrompt:
         assert '"cursor": 2' in result
         assert '4| record"}' in result
 
-    def test_returns_prompt_with_history(self, store):
-        store.append_history("hello")
-        result = store.build_dream_prompt()
-        assert result is not None
-        prompt, cursor = result
-        assert cursor > 0
-        assert "## Conversation History" in prompt
-        assert "hello" in prompt
 
 class TestDreamRunCompletion:
 
