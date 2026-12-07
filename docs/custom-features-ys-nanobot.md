@@ -1028,6 +1028,11 @@ Concretely:
   prefix is preserved, ``_websocket_chat_id`` resolves it to the WebUI
   chat-id ``assistant:qna:01``, the TUI loads the same conversation
   thread stored under the canonical ``assistant:qna#01`` key.
+- The rule is generic over channel and session name (any ``KNOWN_CHANNELS`
+  entry). E.g. ``websocket:engineer:jobs:01`` normalises to
+  ``engineer:jobs#01`` on the classic branch and resolves to WebUI chat-id
+  ``engineer:jobs:01`` on the native TUI branch — same underlying thread.
+  Pinned by ``test_engineer_jobs_resolves_to_same_session``.
 - ``nanobot agent -s assistant:qna#01 --no-tui`` (classic): the canonical
   form is preserved, the classic-prompt branch loads the same SQLite
   row.

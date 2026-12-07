@@ -66,8 +66,10 @@ def test_hook_present_in_agent_body():
 @pytest.mark.parametrize("input_sid,expected", [
     # WebUI form normalises to canonical.
     ("websocket:assistant:qna:01", "assistant:qna#01"),
+    ("websocket:engineer:jobs:01", "engineer:jobs#01"),
     # Canonical form passes through unchanged.
     ("assistant:qna#01", "assistant:qna#01"),
+    ("engineer:jobs#01", "engineer:jobs#01"),
     # Long names with multiple separators
     ("websocket:cli:any_2026-05-24:04", "cli:any_2026-05-24#04"),
     # Classic-prompt default key unchanged.
@@ -116,6 +118,20 @@ def test_both_cli_invocations_resolve_to_same_session():
     a = _normalise("websocket:assistant:qna:01")
     b = _normalise("assistant:qna#01")
     assert a == b == "assistant:qna#01"
+
+
+def test_engineer_jobs_resolves_to_same_session():
+    """Regression test for the user's follow-up request:
+
+        websocket:engineer:jobs:01  ->  engineer:jobs#01
+
+    The grammar is generic over channel and session name; `engineer` is
+    already a KNOWN_CHANNEL, so no production change was needed — this
+    test pins the exact key the user asked about.
+    """
+    a = _normalise("websocket:engineer:jobs:01")
+    b = _normalise("engineer:jobs#01")
+    assert a == b == "engineer:jobs#01"
 
 
 def test_hook_is_gated_on_native_tui():
