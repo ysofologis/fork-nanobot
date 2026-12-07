@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 
 _RESTART_ACK_TIMEOUT_S = 10.0
 USER_SHELL_COMMAND = "/__shell"
+# Both graphical and terminal chat composers provide the $ skill picker.
+CHAT_UI_COMMAND_REPLACEMENTS = {"/skill": "$"}
 
 
 async def cmd_stop(ctx: CommandContext) -> OutboundMessage:
