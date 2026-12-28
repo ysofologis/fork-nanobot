@@ -14,12 +14,11 @@ from nanobot.webui.sidebar_state import (
     default_webui_sidebar_state,
     read_webui_sidebar_state,
     webui_sidebar_state_path,
-    write_webui_sidebar_state,
+    write_webui_sidebar_preferences,
 )
 
 
 def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_path, monkeypatch) -> None:
-    # Defaults when file is missing.
     with monkeypatch.context() as mp:
         d1 = tmp_path / "defaults"
         d1.mkdir()
@@ -27,7 +26,6 @@ def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_pa
         assert read_webui_sidebar_state() == default_webui_sidebar_state()
         assert webui_sidebar_state_path() == d1 / "webui" / "sidebar-state.json"
 
-    # Normalizes partial and invalid fields on read.
     with monkeypatch.context() as mp:
         d2 = tmp_path / "normalize"
         d2.mkdir()
@@ -100,12 +98,11 @@ def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_pa
             "sort": "updated_desc",
         }
 
-    # Write is scoped to config data dir and round-trips cleanly.
     with monkeypatch.context() as mp:
         d3 = tmp_path / "scoped"
         d3.mkdir()
         mp.setattr("nanobot.config.paths.get_data_dir", lambda: d3)
-        written = write_webui_sidebar_state(
+        written = write_webui_sidebar_preferences(
             {
                 "pinned_keys": ["websocket:a"],
                 "archived_keys": ["websocket:b"],
@@ -125,7 +122,6 @@ def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_pa
         assert webui_sidebar_state_path().is_file()
         assert read_webui_sidebar_state() == written
 
-    # Persists only visible (explicit) workbench groups and requires supported workbench version.
     with monkeypatch.context() as mp:
         d4 = tmp_path / "workbench_filter"
         d4.mkdir()
@@ -140,11 +136,11 @@ def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_pa
             }
             for index in range(2_000)
         }
-        filtered = write_webui_sidebar_state({"workbench": {"version": 1, "tabs": tabs}})
+        filtered = write_webui_sidebar_preferences({"workbench": {"version": 1, "tabs": tabs}})
         assert filtered["workbench"] == {"version": 1, "tabs": {}}
         assert webui_sidebar_state_path().stat().st_size < 2_048
 
-        unsupported = write_webui_sidebar_state(
+        unsupported = write_webui_sidebar_preferences(
             {
                 "workbench": {
                     "version": 2,
@@ -154,8 +150,10 @@ def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_pa
         )
         assert unsupported["workbench"] == {"version": 1, "tabs": {}}
 
-    # Serializes concurrent writes across threads.
     with monkeypatch.context() as mp:
+        d5 = tmp_path / "concurrent"
+        d5.mkdir()
+        mp.setattr("nanobot.config.paths.get_data_dir", lambda: d5)
         counter_lock = threading.Lock()
         active_writes = 0
         peak_writes = 0
@@ -170,16 +168,15 @@ def test_sidebar_state_defaults_normalization_persistence_and_concurrency(tmp_pa
                 active_writes -= 1
             return raw
 
-        mp.setattr(sidebar_state, "_write_webui_sidebar_state", fake_write)
-        payloads = [{"write": index} for index in range(12)]
+        mp.setattr(sidebar_state, "_persist_webui_sidebar_state", fake_write)
+        payloads = [{"pinned_keys": [f"websocket:{index}"]} for index in range(12)]
         with ThreadPoolExecutor(max_workers=4) as executor:
-            results = list(executor.map(sidebar_state.write_webui_sidebar_state, payloads))
-        assert results == payloads
+            results = list(executor.map(sidebar_state.write_webui_sidebar_preferences, payloads))
+        assert [result["pinned_keys"] for result in results] == [p["pinned_keys"] for p in payloads]
         assert peak_writes == 1
 
 
 async def test_sidebar_archive_migration_retry_and_preference_preservation(tmp_path, monkeypatch):
-    # Migration imports archived_keys into SQLite, strips them from JSON, and survives reopen.
     with monkeypatch.context() as mp:
         d1 = tmp_path / "migration"
         d1.mkdir()
@@ -228,7 +225,6 @@ async def test_sidebar_archive_migration_retry_and_preference_preservation(tmp_p
         finally:
             await reopened.state.aclose()
 
-    # Import failure preserves JSON source and rolls back SQLite so retry succeeds.
     with monkeypatch.context() as mp:
         d2 = tmp_path / "retry"
         d2.mkdir()
@@ -258,7 +254,6 @@ async def test_sidebar_archive_migration_retry_and_preference_preservation(tmp_p
         finally:
             await manager.state.aclose()
 
-    # Archive-only updates do not rewrite preferences JSON, while damaged files still repair on write.
     with monkeypatch.context() as mp:
         d3 = tmp_path / "archive_only"
         d3.mkdir()

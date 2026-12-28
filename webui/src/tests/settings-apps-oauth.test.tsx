@@ -52,7 +52,6 @@ describe("SettingsView Apps catalog", () => {
   }
 
   it("filters tools by type/readiness/search, offers inline proxy setup, and validates required MCP URLs", async () => {
-    // 1. Combines independent type and readiness filters with search
     {
       const figmaLocal = { ...xmindMcpPreset, name: "figma-local", display_name: "Figma local" };
       const figmaConnected = {
@@ -108,7 +107,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 2. Offers inline proxy setup when shared proxy is missing or blank
     for (const proxy of [null, "", "  ", "http://127.0.0.1:8080"]) {
       const settings = { ...settingsPayload(), runtime_config: { "network.proxy": proxy } };
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -134,6 +132,7 @@ describe("SettingsView Apps catalog", () => {
         const setup = await screen.findByRole("dialog", { name: "Shared proxy" });
         expect(dialog).toBeInTheDocument();
         const input = within(setup).getByRole("textbox", { name: "Shared proxy" });
+        expect(within(setup).getByText("Shared proxy", { selector: "label" })).toHaveProperty("control", input);
         await waitFor(() => expect(input).toHaveFocus());
         fireEvent.click(within(setup).getByRole("button", { name: "Cancel" }));
         expect(await screen.findByRole("dialog", { name: "Xmind" })).toBe(dialog);
@@ -142,7 +141,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 3. Collects an instance MCP URL before starting browser authorization
     {
       const metabasePreset = {
         ...xmindMcpPreset,
@@ -203,7 +201,6 @@ describe("SettingsView Apps catalog", () => {
   });
 
   it("supports OAuth proxy pre-selection, pasted callback completion, and custom remote OAuth config", async () => {
-    // 1. Sets the proxy flag before the first OAuth request, even with no credential fields
     {
       let connected = false;
       const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -319,7 +316,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 2. Configures OAuth for a custom remote MCP without importing JSON
     {
       const customPreset = {
         ...xmindMcpPreset,
@@ -401,7 +397,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 3. Offers a pasted callback flow when the remote WebUI uses HTTP
     {
       let completed = false;
       const callbackUrl = "http://127.0.0.1:8765/auth/mcp/callback?code=oauth-code&state=manual-state";
@@ -498,7 +493,6 @@ describe("SettingsView Apps catalog", () => {
   });
 
   it("reports runtime failures, refreshes connecting snapshots, and reconnects unusable custom MCPs", async () => {
-    // 1. Shows real OAuth runtime failure, zh-CN localization, and restarts authorization
     {
       const failedPreset = {
         ...xmindMcpPreset,
@@ -561,7 +555,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 2. Keeps an OAuth runtime failure visible after credentials are cleared
     {
       const failedPreset = {
         ...xmindMcpPreset,
@@ -593,7 +586,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 3. Refreshes a connecting MCP snapshot until the runtime attempt settles
     {
       const connectingPreset = {
         ...xmindMcpPreset,
@@ -646,7 +638,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 4. Keeps an unusable custom MCP out of Ready until reconnect succeeds
     for (const runtime of [
       { runtime_status: "failed" },
       { runtime_status: "connected", proxy_apply_status: "failed" },
@@ -712,7 +703,6 @@ describe("SettingsView Apps catalog", () => {
   });
 
   it("reads back proxy changes based on status code and silently removes MCP connections", async () => {
-    // 1. Uses status code, not message text, to decide whether to read back a proxy change
     for (const { status, message, timeout } of [
       { status: 504, message: "No reply", timeout: true },
       { status: 400, message: "WebUI request timed out after 20000ms", timeout: false },
@@ -743,8 +733,9 @@ describe("SettingsView Apps catalog", () => {
       const dialog = await screen.findByRole("dialog", { name: "Xmind" });
       fireEvent.click(within(dialog).getByRole("tab", { name: "Connection" }));
       fireEvent.click(within(dialog).getByRole("switch", { name: "Use proxy" }));
-      const notice = await within(dialog).findByText(timeout ? i18n.t("settings.mcp.requestTimeout") : message);
-      expect(notice.closest('[data-toast-tone="error"]'), `status=${status}`).not.toBeNull();
+      const notice = await screen.findByRole("alert");
+      expect(notice).toHaveTextContent(timeout ? i18n.t("settings.mcp.requestTimeout") : message);
+      expect(notice.closest('body > [data-toast-viewport="catalog"] [data-toast-tone="error"]'), `status=${status}`).not.toBeNull();
       if (timeout) {
         expect(await within(dialog).findByText(i18n.t("settings.mcp.connectingLabel"), { exact: true })).toBeInTheDocument();
         await waitFor(() => expect(readsAfterSubmit).toBe(2), { timeout: 2500 });
@@ -757,7 +748,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 2. Silently removes an MCP when the card already shows the result
     {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
@@ -800,6 +790,8 @@ describe("SettingsView Apps catalog", () => {
       const dialog = screen.getByRole("dialog", { name: "Xmind" });
       fireEvent.click(within(dialog).getByRole("tab", { name: "Connection" }));
       fireEvent.click(within(dialog).getByRole("button", { name: "Remove connection" }));
+      const removeConfirm = await screen.findByRole("alertdialog", { name: "Remove Xmind?" });
+      fireEvent.click(within(removeConfirm).getByRole("button", { name: "Remove" }));
 
       await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
         "settings.mcp.remove",
@@ -811,7 +803,6 @@ describe("SettingsView Apps catalog", () => {
   });
 
   it("handles OAuth popup cancellation, blocked-popup recovery, and COOP-isolated tabs", async () => {
-    // 1. Lets the user cancel an active OAuth connection after closing the popup
     {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
@@ -871,7 +862,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 2. Offers a one-click recovery when the OAuth popup is blocked
     {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
@@ -920,7 +910,6 @@ describe("SettingsView Apps catalog", () => {
       resetSubScenario();
     }
 
-    // 3. Does not mistake a COOP-isolated OAuth tab for a blocked popup
     {
       let popupIsolated = false;
       let statusCalls = 0;
@@ -983,5 +972,87 @@ describe("SettingsView Apps catalog", () => {
       );
       expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     }
+  });
+
+  it("aborts MCP OAuth polling on unmount and isolates concurrent action busy states across items", async () => {
+    let resolveStatus!: (response: Response) => void;
+    let statusCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return jsonResponse(settingsPayload());
+      if (url === "/api/settings/cli-apps") return jsonResponse({ apps: [], installed_count: 0 });
+      if (url === "/api/settings/mcp-presets") return jsonResponse({ presets: [xmindMcpPreset], installed_count: 0 });
+      if (url === "/api/settings/mcp-oauth/status?flow_id=flow-unmount") {
+        statusCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveStatus = resolve;
+        });
+      }
+      return { ok: false, status: 404, text: async () => "Not found" } as Response;
+    }));
+    requestMutationMock.mockImplementation(async (action: string) => {
+      if (action === "settings.mcp.oauth_start") {
+        return {
+          flow_id: "flow-unmount", name: "xmind", status: "authorization_required", expires_in: 300,
+          authorization_url: "https://accounts.xmind.test/authorize?state=unmount",
+        };
+      }
+      return settingsPayload();
+    });
+    vi.stubGlobal("open", vi.fn(() => null));
+    const view = renderSettingsView({ initialSection: "apps" });
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
+    await connectXmind();
+    await waitFor(() => expect(statusCalls).toBe(1), { timeout: 2500 });
+    view.unmount();
+    resolveStatus(jsonResponse({
+      flow_id: "flow-unmount", name: "xmind", status: "authorization_required", expires_in: 300,
+      authorization_url: "https://accounts.xmind.test/authorize?state=unmount",
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(statusCalls).toBe(1);
+    resetSubScenario();
+
+    const firstPreset = { ...xmindMcpPreset, transport: "stdio" as const, auth: null, required_fields: [] };
+    const secondPreset = { ...firstPreset, name: "linear", display_name: "Linear" };
+    let resolveFirst!: (value: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return jsonResponse(settingsPayload());
+      if (url === "/api/settings/cli-apps") return jsonResponse({ apps: [], installed_count: 0 });
+      if (url === "/api/settings/mcp-presets") return jsonResponse({ presets: [firstPreset, secondPreset], installed_count: 0 });
+      return jsonResponse({});
+    }));
+    requestMutationMock.mockImplementation((_action: string, args: { name?: string }) => {
+      if (args.name === "xmind") return new Promise((resolve) => { resolveFirst = resolve; });
+      return new Promise((resolve) => { resolveSecond = resolve; });
+    });
+    renderSettingsView({ initialSection: "apps" });
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
+    fireEvent.click(await screen.findByRole("button", { name: "Connect Xmind" }));
+    fireEvent.click(screen.getByRole("button", { name: "Connect Linear" }));
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: "Connect Xmind" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Connect Linear" })).toBeDisabled();
+
+    await act(async () => {
+      resolveFirst({ presets: [{ ...firstPreset, installed: true, configured: true, status: "configured" }, secondPreset], installed_count: 1 });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Manage Xmind" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Connect Linear" })).toBeDisabled();
+
+    await act(async () => {
+      resolveSecond({
+        presets: [
+          { ...firstPreset, installed: true, configured: true, status: "configured" },
+          { ...secondPreset, installed: true, configured: true, status: "configured" },
+        ],
+        installed_count: 2,
+      });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Manage Linear" })).toBeEnabled());
   });
 });

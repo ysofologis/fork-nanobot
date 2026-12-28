@@ -57,9 +57,9 @@ from nanobot.webui.settings_contracts import (
     SettingsRequest,
     SettingsRouteResult,
     WebUISettingsError,
-    bounded_int,
+    bounded_int_param_alias,
+    flag_param,
     query_first,
-    query_first_alias,
 )
 from nanobot.webui.settings_runtime import runtime_config_payload
 
@@ -117,7 +117,6 @@ _SKIP_FIELD = object()
 
 
 def docs_version(version: str) -> str:
-    """Map package versions to the matching public docs path."""
     normalized = version.strip()
     if _DOCS_STABLE_VERSION_RE.fullmatch(normalized):
         return normalized
@@ -155,10 +154,6 @@ def system_settings_payload(
             "workspace_path": str(config.workspace_path),
             "gateway_host": config.gateway.host,
             "gateway_port": config.gateway.port,
-            "heartbeat": {
-                "enabled": config.gateway.heartbeat.enabled,
-                "interval_s": config.gateway.heartbeat.interval_s,
-            },
             "dream": {
                 "schedule": defaults.dream.describe_schedule(),
             },
@@ -190,7 +185,6 @@ def system_settings_payload(
 
 
 def settings_usage_payload(config: Config, *, details: bool = False) -> dict[str, Any]:
-    """Return only the 30-day usage projection currently displayed."""
     return llm_usage_payload(
         timezone_name=config.agents.defaults.timezone,
         view="models" if details else "overview",
@@ -213,13 +207,15 @@ def update_agent_system_settings(config: Config, query: QueryParams) -> tuple[bo
         defaults.timezone = timezone
         defaults.timezone_mode = "manual"
 
-    tool_hint_max_length = query_first_alias(
+    tool_hint_max_length = bounded_int_param_alias(
         query,
         "tool_hint_max_length",
         "toolHintMaxLength",
+        20,
+        500,
     )
     if tool_hint_max_length is not None:
-        defaults.tool_hint_max_length = bounded_int(tool_hint_max_length, "tool_hint_max_length", 20, 500)
+        defaults.tool_hint_max_length = tool_hint_max_length
     restart = defaults.timezone != before.timezone or defaults.tool_hint_max_length != before.tool_hint_max_length
     return defaults != before, restart
 
@@ -391,10 +387,8 @@ def assign_channel_config_value(
         target = cast(dict[str, Any], current)
     key = parts[-1]
     if inheritable:
-        # Do not leave an older snake_case override shadowing this UI edit.
         target.pop(to_snake(key), None)
         if value is None:
-            # Absence restores inheritance and remains readable by older configs.
             target.pop(key, None)
             return
     target[key] = value
@@ -437,8 +431,6 @@ def pairing_payload(
 
 
 class SystemSettingsHandler:
-    """Handle channel and system commands behind a transport-neutral request DTO."""
-
     def __init__(
         self, settings: WebUISettingsServices, logger: Any, admission: RuntimeAdmission,
     ) -> None:
@@ -460,7 +452,6 @@ class SystemSettingsHandler:
         )
 
     async def close(self) -> None:
-        """Release channel-owned setup sessions during gateway shutdown."""
         await self._update_jobs.close()
         if self._remove_update_work is not None:
             self._remove_update_work()
@@ -673,15 +664,11 @@ class SystemSettingsHandler:
         except UpdatePlanNotFoundError:
             return SettingsRouteResult.failure(404, "The update plan is no longer available. Check again.")
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, httpx.HTTPError) as exc:
-            # A parser/subprocess error may contain local configuration or source
-            # credentials. Neither belongs in a remote response.
             self.logger.warning("could not inspect the gateway's update plan ({})", type(exc).__name__)
             return SettingsRouteResult.failure(409, "Could not verify an update plan for this installation. No update was started.")
         return SettingsRouteResult.success({
             "plan": review.model_dump(mode="json"),
             "installation_allowed": self.allow_feature_package_install(request),
-            # This exact review is consumed by the durable preparation/handoff
-            # routes, never by the legacy unbound latest-release mutation.
             "execution_available": review.execution_blocked_reason is None,
         })
 
@@ -690,11 +677,7 @@ class SystemSettingsHandler:
         request: SettingsRequest,
         operations: SystemSettingsOperations,
     ) -> SettingsRouteResult:
-        installed_only = (query_first(request.query, "installed_only") or "").lower() in {
-            "1",
-            "true",
-            "yes",
-        }
+        installed_only = flag_param(request.query, "installed_only")
         try:
             payload = await operations.cli_apps_payload(
                 installed_only=installed_only,
@@ -764,11 +747,7 @@ class SystemSettingsHandler:
         action: str,
         operations: SystemSettingsOperations,
     ) -> SettingsRouteResult:
-        install_only = (
-            action == "enable"
-            and (query_first(request.query, "install_only") or "").strip().lower()
-            in {"1", "true", "yes"}
-        )
+        install_only = action == "enable" and flag_param(request.query, "install_only")
         try:
             payload = await self._run_feature_action(request, action, request.query, operations)
         except OptionalFeatureError as exc:
@@ -895,11 +874,7 @@ class SystemSettingsHandler:
         instance_id = (
             query_first(request.query, "instance_id") or "default"
         ).strip()
-        enable = (query_first(request.query, "enable") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }
+        enable = flag_param(request.query, "enable")
         try:
             saved = await asyncio.to_thread(
                 self._save_channel_config_values,
@@ -1052,12 +1027,12 @@ class SystemSettingsHandler:
         try:
             query = request.query
             if isinstance(query, MutationParams):
-                # Channel connectors expose a scalar form interface, not structured JSON fields.
                 query = {
-                    key: [value]
-                    for key in query.values
+                    key: ["true" if value else "false"] if isinstance(value, bool) else [str(value)]
+                    for key, value in query.values.items()
                     if key not in {"channel", "values", "authorization_response"}
-                    and (value := query_first(query, key)) is not None
+                    and value is not None
+                    and isinstance(value, (str, bool, int, float))
                 }
             payload = await connector.handle(action, query)
         except ChannelConnectError as exc:
@@ -1224,13 +1199,11 @@ class SystemSettingsHandler:
             try:
                 method = installation_method(await asyncio.to_thread(inspect_update_installation))
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-                method = None  # Unknown owner must not imply one-click eligibility.
+                method = None
             return SettingsRouteResult.success({
                 **update_info, "can_change_channel": self.allow_feature_package_install(request),
                 "installation_method": method,
             })
-        # An older client cannot interpret waiting/withdrawn/unavailable states.
-        # Report a failure rather than converting them to its green "up to date".
         if update_info["releaseStatus"]["state"] not in {"available", "current", "ahead"}:
             return SettingsRouteResult.failure(409, "No verified update result is available. Open this gateway's current WebUI to check its release channel.")
         return SettingsRouteResult.success({"updateAvailable": update_info["updateAvailable"]})

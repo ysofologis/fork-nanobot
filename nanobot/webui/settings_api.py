@@ -1,10 +1,3 @@
-"""Stable compatibility facade for WebUI settings.
-
-The gateway owns serialization and the explicit config path. Business DTOs,
-validation, and updates live in the model/provider, capability, and system
-domains; this module preserves the established Python and HTTP-facing seams.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
@@ -29,24 +22,10 @@ if TYPE_CHECKING:
 
 RuntimeSurface = Literal["browser", "native"]
 
-# Preserve established direct imports of focused helpers.
-_docs_version = system.docs_version
-_query_first = contracts.query_first
-_model_catalog_kind = models.model_catalog_kind
 _oauth_provider_status = models.oauth_provider_status
 
 
 _NATIVE_CAPABILITIES = ("can_restart_engine", "can_open_logs", "can_export_diagnostics")
-_RESTART_BEHAVIOR_BY_SECTION = {
-    "appearance": "none",
-    "models": "none",
-    "providers": "none",
-    "runtime": "engineRestart",
-    "browser": "engineRestart",
-    "image": "engineRestart",
-    "apps": "engineRestart",
-    "advanced": "appRestart",
-}
 
 
 def _load_settings_config(config_path: Path | None) -> Config:
@@ -80,19 +59,13 @@ def runtime_capabilities(
     return result
 
 
-def restart_behavior_by_section(surface: str | None = "browser") -> dict[str, str]:
-    return dict(_RESTART_BEHAVIOR_BY_SECTION)
-
-
 def decorate_settings_payload(
     payload: dict[str, Any],
     *,
     surface: str | None = "browser",
     runtime_capability_overrides: dict[str, Any] | None = None,
     restart_required_sections: list[str] | None = None,
-    apply_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Attach runtime-surface metadata without changing the core settings shape."""
     surface_value = _normalize_surface(surface)
     sections = restart_required_sections
     if sections is None:
@@ -110,13 +83,12 @@ def decorate_settings_payload(
         surface_value,
         runtime_capability_overrides,
     )
-    result["restart_behavior_by_section"] = restart_behavior_by_section(surface_value)
     result["restart_required_sections"] = sections
     if sections:
         result["requires_restart"] = True
     else:
         result["requires_restart"] = bool(result.get("requires_restart", False))
-    result["apply_state"] = apply_state or {
+    result["apply_state"] = {
         "status": "pending" if result["requires_restart"] else "idle",
         "sections": sections,
     }
@@ -129,7 +101,6 @@ def settings_payload(
     surface: str | None = "browser",
     runtime_capability_overrides: dict[str, Any] | None = None,
     restart_required_sections: list[str] | None = None,
-    apply_state: dict[str, Any] | None = None,
     config_path: Path | None = None,
     include_usage: bool = False,
 ) -> dict[str, Any]:
@@ -156,7 +127,6 @@ def settings_payload(
         surface=surface,
         runtime_capability_overrides=runtime_capability_overrides,
         restart_required_sections=restart_required_sections,
-        apply_state=apply_state,
     )
 
 
@@ -202,11 +172,11 @@ def create_model_configuration(
         query,
         oauth_status=_oauth_provider_status,
     )
-    if _query_first(query, "append_to_order") == "true":
+    if contracts.flag_param(query, "append_to_order"):
         models.append_model_call_order(config, name, oauth_status=_oauth_provider_status)
     _save_settings_config(config, config_path)
     payload = settings_payload(
-        config_path=config_path, include_usage=_query_first(query, "include_usage") != "false",
+        config_path=config_path, include_usage=contracts.flag_param(query, "include_usage", default=True),
     )
     payload["created_model_preset"] = name
     return payload
@@ -243,7 +213,7 @@ def update_model_configuration(
         else:
             _save_settings_config(config, config_path)
     return settings_payload(
-        config_path=config_path, include_usage=_query_first(query, "include_usage") != "false",
+        config_path=config_path, include_usage=contracts.flag_param(query, "include_usage", default=True),
     )
 
 
@@ -289,6 +259,17 @@ def create_provider_settings(
     payload = settings_payload(config_path=config_path)
     payload["created_provider"] = provider_key
     return payload
+
+
+def delete_provider_settings(
+    query: QueryParams,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    config = _load_settings_config(config_path)
+    models.delete_provider_settings(config, query)
+    _save_settings_config(config, config_path)
+    return settings_payload(config_path=config_path)
 
 
 def update_provider_settings(

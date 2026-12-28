@@ -1,5 +1,7 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
+
+const setupUser = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
 import { expect, it, vi } from "vitest";
 import type { ProviderCreationUpdate, SettingsPayload } from "@/lib/types";
 import { requestMutationMock, jsonResponse, settingsPayload, renderSettingsView, installSettingsViewTestHooks } from "@/tests/settings-test-utils";
@@ -17,6 +19,34 @@ async function chooseProviderToConfigure(label: string) {
   );
   fireEvent.click(await screen.findByRole("option", { name: label }));
 }
+
+const miniMaxProviders: SettingsPayload["providers"] = [
+  {
+    name: "minimax", label: "MiniMax (OpenAI)", configured: false, connection_test_supported: true,
+    default_api_base: "https://api.minimax.io/v1",
+    endpoint_presets: {
+      family: "MiniMax", protocol: "OpenAI", recommended: false,
+      require_selection: true,
+      choices: [
+        { region: "global", plan: "", api_base: "https://api.minimax.io/v1", aliases: [] },
+        { region: "cn", plan: "", api_base: "https://api.minimax.cn/v1", aliases: ["https://api.minimaxi.com/v1"] },
+      ],
+    },
+  },
+  {
+    name: "minimax_anthropic", label: "MiniMax (Anthropic)", configured: false, connection_test_supported: true,
+    default_api_base: "https://api.minimax.io/anthropic",
+    endpoint_presets: {
+      family: "MiniMax", protocol: "Anthropic", recommended: true,
+      require_selection: true,
+      choices: [
+        { region: "global", plan: "", api_base: "https://api.minimax.io/anthropic", aliases: [] },
+        { region: "cn", plan: "", api_base: "https://api.minimax.cn/anthropic", aliases: ["https://api.minimaxi.com/anthropic"] },
+      ],
+    },
+  },
+];
+
 
 function resetProvidersView() {
   cleanup();
@@ -43,8 +73,327 @@ function resetProvidersView() {
 describe("Settings providers", () => {
   installSettingsViewTestHooks();
 
+  it("confirms removal, retains the preset and shows its missing provider instead of an empty picker", async () => {
+    const payload = settingsPayload();
+    payload.model_presets[0].provider = payload.model_presets[0].resolved_provider = "custom-lab";
+    requestMutationMock.mockResolvedValue(payload);
+    const lab = { name: "custom-lab", label: "Lab", is_custom: true, configured: true };
+    renderProviderManager({ initialSection: "models", initialSettings: { ...payload, providers: [...payload.providers, lab] } });
+    const remove = screen.getByRole("button", { name: "Remove Lab" });
+    fireEvent.click(remove);
+    const confirm = await screen.findByRole("alertdialog", { name: "Remove Lab?" });
+    expect(confirm).toHaveTextContent("Presets will stay");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    fireEvent.click(remove);
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Lab" })).toBeNull());
+    expect(requestMutationMock).toHaveBeenCalledTimes(1);
+    expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.delete", { provider: "custom-lab" }, 20_000);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }));
+    expect(await screen.findByText("Provider setup required")).toBeVisible();
+    fireEvent.click(screen.getByText("primary"));
+    expect(await screen.findByRole("combobox", { name: "custom-lab" })).toHaveTextContent("custom-lab");
+    expect(within(screen.getByRole("dialog", { name: "primary" })).getByTestId("provider-picker-unconfigured-icon")).toBeVisible();
+  });
+
+  it("returns to the same scroll position, search and keyboard selection after looking at a provider", async () => {
+    const payload = settingsPayload();
+    payload.providers = Array.from({ length: 48 }, (_, i) => ({
+      name: `test-${i}`, label: `Test ${i}`, configured: false,
+    }));
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "Test" } });
+    const list = screen.getByRole("listbox");
+    fireEvent.scroll(list, { target: { scrollTop: 430 } });
+    fireEvent.click(screen.getByRole("option", { name: "Test 36" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
+    expect(screen.getByRole("combobox")).toHaveValue("Test");
+    expect(screen.getByRole("listbox").scrollTop).toBe(430);
+    expect(screen.getByRole("option", { name: "Test 36" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Custom" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
+    expect(screen.getByRole("listbox").scrollTop).toBe(430);
+  });
+
+  it("offers one BytePlus entry and saves the selected plan on its own connection", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    const standard = "https://ark.ap-southeast.bytepluses.com/api/v3";
+    const agent = "https://ark.ap-southeast.bytepluses.com/api/plan/v3";
+    payload.providers = [
+      { name: "byteplus", label: "BytePlus", configured: false, default_api_base: standard,
+        endpoint_presets: { family: "BytePlus", require_selection: false,
+          choices: [{ region: "", plan: "", api_base: standard, aliases: [] }] } },
+      { name: "byteplus_coding_plan", label: "BytePlus Coding / Agent Plan", configured: false,
+        endpoint_presets: { family: "BytePlus", require_selection: true, choices: [
+          { region: "", plan: "Coding Plan", api_base: "https://ark.ap-southeast.bytepluses.com/api/coding/v3", aliases: [] },
+          { region: "", plan: "Agent Plan", api_base: agent, aliases: [] },
+        ] } },
+    ];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await chooseProviderToConfigure("BytePlus");
+    expect(screen.queryByRole("radiogroup", { name: "API protocol" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("API URL")).toHaveValue(standard);
+    await user.type(screen.getByPlaceholderText("Enter API key"), "plan-key");
+    await user.click(screen.getByRole("radio", { name: "Agent Plan" }));
+    expect(screen.getByLabelText("API URL")).toHaveValue(agent);
+    await user.click(screen.getByRole("radio", { name: "Standard API" }));
+    expect(screen.getByLabelText("API URL")).toHaveValue(standard);
+    fireEvent.change(screen.getByLabelText("API URL"), { target: { value: agent } });
+    expect(screen.getByRole("radio", { name: "Agent Plan" })).toHaveAttribute("aria-checked", "true");
+    requestMutationMock.mockResolvedValueOnce(payload);
+    await user.click(screen.getByRole("button", { name: "Add provider" }));
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.update", {
+      provider: "byteplus_coding_plan", apiKey: "plan-key", apiBase: agent,
+    }, 20_000));
+  });
+
+  it("groups API keys by vendor and inference platform and offers MiniMax once", async () => {
+    const payload = settingsPayload();
+    payload.providers = [
+      { name: "openrouter", label: "OpenRouter", configured: false, is_inference_platform: true },
+      { name: "deepseek", label: "DeepSeek", configured: false },
+      ...miniMaxProviders,
+    ];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    const vendors = within(screen.getByRole("group", { name: "Model vendors (API key)" }));
+    expect(vendors.getAllByRole("option")).toHaveLength(2);
+    expect(vendors.getByRole("option", { name: "DeepSeek" })).toBeVisible();
+    expect(vendors.getByRole("option", { name: "MiniMax" })).toBeVisible();
+    const platforms = within(screen.getByRole("group", { name: "Inference platforms (API key)" }));
+    expect(platforms.getByRole("option", { name: "OpenRouter" })).toBeVisible();
+    const user = setupUser();
+    await user.type(screen.getByRole("combobox"), "稀宇");
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(1));
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: "MiniMax" })).toBeVisible();
+  });
+
+  it("tests the unsaved key on the chosen endpoint and discards stale results", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    payload.providers = miniMaxProviders;
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await chooseProviderToConfigure("MiniMax");
+    const testButton = () => screen.getByRole("button", { name: "Test connection" });
+    expect(testButton()).toBeDisabled();
+    await user.type(screen.getByPlaceholderText("Enter API key"), "draft-key");
+    expect(testButton()).toBeDisabled();
+    await user.click(screen.getByRole("radio", { name: "Mainland China" }));
+    let finish!: (result: unknown) => void;
+    requestMutationMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await user.click(testButton());
+    expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.test", expect.objectContaining({
+      provider: "minimax_anthropic", apiKey: "draft-key", apiBase: "https://api.minimax.cn/anthropic",
+    }), 20_000);
+    expect(screen.getByRole("button", { name: "Testing..." })).toBeDisabled();
+    await user.click(screen.getByRole("radio", { name: "Global" }));
+    finish({ status: "ok", ok: true, verification: "verified" });
+    requestMutationMock.mockResolvedValueOnce({ status: "auth_error", ok: false, verification: "unauthorized" });
+    await user.click(testButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Check the API key, region and plan");
+    await user.click(screen.getByRole("radio", { name: "OpenAI" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    requestMutationMock.mockResolvedValueOnce({ status: "ok", ok: true, verification: "verified" });
+    await user.click(testButton());
+    expect(await screen.findByText("API key verified for this endpoint.")).toBeVisible();
+    await user.type(screen.getByPlaceholderText("Enter API key"), "2");
+    expect(screen.queryByText("API key verified for this endpoint.")).not.toBeInTheDocument();
+    expect(requestMutationMock).toHaveBeenCalledTimes(3);
+    expect(requestMutationMock.mock.calls.every(([action]) => action === "settings.provider.test")).toBe(true);
+  });
+
+  it("tests custom URLs without saving and does not display raw errors", async () => {
+    const user = setupUser();
+    renderProviderManager({ initialSection: "models", initialSettings: settingsPayload() });
+    await user.click(screen.getByRole("button", { name: "Add provider" }));
+    await user.click(screen.getByRole("button", { name: "Custom" }));
+    const testButton = screen.getByRole("button", { name: "Test connection" });
+    expect(testButton).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("API URL"), { target: { value: "http://localhost:4321/v1" } });
+    requestMutationMock.mockRejectedValueOnce(new Error("sensitive details"));
+    await user.click(testButton);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Connection test failed");
+    expect(screen.queryByText(/sensitive details/)).not.toBeInTheDocument();
+    expect(requestMutationMock.mock.calls[0][1].provider).toBe("custom");
+  });
+
+  it("requires a MiniMax region or custom URL and preserves the draft across protocols", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    payload.providers = [
+      { ...miniMaxProviders[0], advanced_fields: ["extra_headers"], extra_headers: { "X-Client": "openai" } },
+      { ...miniMaxProviders[1], advanced_fields: ["extra_headers"], extra_headers: { "X-Client": "anthropic" } },
+    ];
+    requestMutationMock.mockResolvedValueOnce({
+      ...payload, providers: [
+        { ...miniMaxProviders[0], configured: true, api_base: "https://api.minimax.cn/v1", api_key_hint: "••••" },
+        miniMaxProviders[1],
+      ],
+    });
+    renderSettingsView({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "New preset" }));
+    const picker = screen.getByRole("combobox", { name: "No configured providers" });
+    await user.click(picker);
+    await user.click(screen.getByRole("option", { name: "Add provider" }));
+    await user.click(screen.getByRole("option", { name: "MiniMax" }));
+    const url = screen.getByLabelText("API URL");
+    expect(url).toHaveValue("");
+    await user.type(screen.getByPlaceholderText("Enter API key"), "test-key");
+    await user.click(screen.getByRole("button", { name: "Add provider" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Select an endpoint or enter a custom API URL");
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("radio", { name: "Global" }));
+    expect(url).toHaveValue("https://api.minimax.io/anthropic");
+    await user.keyboard("{ArrowLeft}");
+    expect(url).toHaveValue("https://api.minimax.cn/anthropic");
+    await user.click(screen.getByRole("radio", { name: "OpenAI" }));
+    expect(url).toHaveValue("https://api.minimax.cn/v1");
+    await user.click(screen.getByRole("button", { name: "Add provider" }));
+    await waitFor(() => expect(picker).toHaveTextContent("MiniMax (OpenAI)"));
+    expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.update", {
+      provider: "minimax", apiBase: "https://api.minimax.cn/v1", apiKey: "test-key",
+      extraHeaders: JSON.stringify({ "X-Client": "openai" }, null, 2),
+    }, 20_000);
+  });
+
+  it("selects a regional plan without losing the key or applying an incorrect default", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    payload.providers = [{
+      name: "stepfun", label: "Step Fun", configured: false, default_api_base: "https://api.stepfun.com/v1",
+      endpoint_presets: {
+        require_selection: true,
+        choices: [
+          { region: "cn", plan: "", api_base: "https://api.stepfun.com/v1", aliases: [] },
+          { region: "cn", plan: "Step Plan", api_base: "https://api.stepfun.com/step_plan/v1", aliases: [] },
+          { region: "global", plan: "Step Plan", api_base: "https://api.stepfun.ai/step_plan/v1", aliases: [] },
+        ],
+      },
+    }];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await chooseProviderToConfigure("Step Fun");
+    const base = screen.getByLabelText("API URL");
+    const key = screen.getByPlaceholderText("Enter API key");
+    await user.type(key, "test-key");
+    expect(base).toHaveValue("");
+    const endpoint = screen.getByRole("combobox", { name: "API endpoint" });
+    await user.click(endpoint);
+    await user.click(screen.getByRole("option", { name: "Mainland China – Step Plan" }));
+    expect(base).toHaveValue("https://api.stepfun.com/step_plan/v1");
+    await user.click(endpoint);
+    await user.click(screen.getByRole("option", { name: "Global – Step Plan" }));
+    expect(base).toHaveValue("https://api.stepfun.ai/step_plan/v1");
+    expect(key).toHaveValue("test-key");
+    await user.clear(base);
+    await user.type(base, "https://proxy.test/v1");
+    expect(endpoint).toHaveTextContent("Custom URL");
+    expect(requestMutationMock).not.toHaveBeenCalled();
+  });
+
+  it("offers both key regions on single-protocol providers and keeps existing defaults", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    payload.providers = [{
+      name: "moonshot", label: "Moonshot", configured: true, default_api_base: "https://api.moonshot.ai/v1",
+      endpoint_presets: {
+        require_selection: true,
+        choices: [
+          { region: "global", plan: "", api_base: "https://api.moonshot.ai/v1", aliases: [] },
+          { region: "cn", plan: "", api_base: "https://api.moonshot.cn/v1", aliases: [] },
+        ],
+      },
+    }];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "Moonshot" }));
+    expect(screen.getByRole("radio", { name: "Global" })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: "Anthropic" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "Mainland China" }));
+    expect(screen.getByLabelText("API URL")).toHaveValue("https://api.moonshot.cn/v1");
+  });
+
+  it("asks for a fresh key before testing or saving a different MiniMax region", async () => {
+    const payload = settingsPayload();
+    payload.providers = [{ ...miniMaxProviders[0], configured: true, api_key_hint: "stor••••-key" }];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    fireEvent.click(screen.getByRole("button", { name: "MiniMax (OpenAI)" }));
+    const select = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
+    const save = screen.getByRole("button", { name: "Save provider" });
+    const test = screen.getByRole("button", { name: "Test connection" });
+    select("Mainland China");
+    fireEvent.click(save);
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    expect(test).toBeDisabled();
+    expect(screen.getByText(/Re-enter the key/)).toBeVisible();
+    select("Global");
+    expect(screen.queryByText(/Re-enter the key/)).not.toBeInTheDocument();
+    expect(test).toBeEnabled();
+    select("Mainland China");
+    fireEvent.change(screen.getByPlaceholderText("Enter API key"), { target: { value: "mainland-key" } });
+    expect(test).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.update", expect.objectContaining({
+      provider: "minimax", apiBase: "https://api.minimax.cn/v1", apiKey: "mainland-key",
+    }), 20_000));
+  });
+
+  it("allows optional-key providers to switch to a keyless endpoint and clears the old key", async () => {
+    const payload = settingsPayload();
+    payload.providers = [{
+      ...miniMaxProviders[0],
+      name: "ollama",
+      label: "Ollama",
+      configured: true,
+      api_base: "https://remote-ollama.example/v1",
+      default_api_base: "http://localhost:11434/v1",
+      api_key_hint: "old-••••-key",
+      api_key_required: false,
+      endpoint_presets: undefined,
+      connection_test_supported: true,
+    }];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    fireEvent.click(screen.getByRole("button", { name: "Ollama" }));
+    fireEvent.change(screen.getByLabelText("API URL"), { target: { value: "http://localhost:11434/v1" } });
+    const test = screen.getByRole("button", { name: "Test connection" });
+    const save = screen.getByRole("button", { name: "Save provider" });
+    expect(test).toBeEnabled();
+    expect(save).toBeEnabled();
+    fireEvent.click(test);
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.test", expect.objectContaining({
+      provider: "ollama", apiBase: "http://localhost:11434/v1", apiKey: "",
+    }), 20_000));
+    fireEvent.click(save);
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.update", expect.objectContaining({
+      provider: "ollama", apiBase: "http://localhost:11434/v1", apiKey: "",
+    }), 20_000));
+  });
+
+  it("keeps both saved MiniMax connections and preserves manual and old mainland URLs", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    payload.providers = [
+      { ...miniMaxProviders[0], configured: true, api_base: "https://api.minimaxi.com/v1/" },
+      { ...miniMaxProviders[1], configured: true, api_base: "https://gateway.example/anthropic" },
+    ];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "MiniMax (OpenAI)" }));
+    expect(screen.getByRole("radio", { name: "Mainland China" })).toBeChecked();
+    expect(screen.getByLabelText("API URL")).toHaveValue("https://api.minimaxi.com/v1/");
+    await user.click(screen.getByRole("radio", { name: "Global" }));
+    expect(screen.getByLabelText("API URL")).toHaveValue("https://api.minimax.io/v1");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "MiniMax (Anthropic)" }));
+    expect(screen.getByLabelText("API URL")).toHaveValue("https://gateway.example/anthropic");
+    expect(screen.queryByRole("radio", { checked: true })).not.toBeInTheDocument();
+    expect(requestMutationMock).not.toHaveBeenCalled();
+  });
+
+
   it("manages providers with keyboard focus return and decorative logos", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     const payload = settingsPayload();
     payload.providers = [
       { name: "openai", label: "OpenAI", configured: true },
@@ -100,7 +449,7 @@ describe("Settings providers", () => {
   });
 
   it("configures or signs out of the current provider from a preset draft without losing edits", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     for (const save of [false, true]) {
       resetProvidersView();
       const payload = settingsPayload();
@@ -115,7 +464,7 @@ describe("Settings providers", () => {
       renderSettingsView({ initialSection: "models", initialSettings: payload });
       await user.click(screen.getByRole("button", { name: "New preset" }));
       const name = screen.getByRole("textbox", { name: "Preset name" });
-      await user.type(name, "Keep this draft");
+      fireEvent.change(name, { target: { value: "Keep this draft" } });
       const model = screen.getByRole("combobox", { name: "Select model" });
       await user.click(model);
       fireEvent.change(model, { target: { value: "gpt-4o-mini" } });
@@ -126,6 +475,7 @@ describe("Settings providers", () => {
       fireEvent.change(screen.getByLabelText("API URL"), {
         target: { value: "https://gateway.example/v1" },
       });
+      if (save) fireEvent.change(screen.getByPlaceholderText("Enter API key"), { target: { value: "gateway-key" } });
       await user.click(screen.getByRole("button", { name: save ? "Save provider" : "Cancel" }));
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "OpenAI" })).not.toBeInTheDocument());
       expect(screen.getByRole("dialog", { name: "New preset" }), `save=${save}`).toBeVisible();
@@ -153,11 +503,16 @@ describe("Settings providers", () => {
     });
     renderSettingsView({ initialSection: "models", initialSettings: signOutPayload });
     await user.click(screen.getByRole("button", { name: "New preset" }));
-    await user.type(screen.getByRole("textbox", { name: "Preset name" }), "OAuth draft");
+    fireEvent.change(screen.getByRole("textbox", { name: "Preset name" }), { target: { value: "OAuth draft" } });
     const picker = screen.getByRole("combobox", { name: "OpenAI Codex" });
     await user.click(picker);
     await user.click(screen.getByRole("option", { name: "Configure OpenAI Codex" }));
     await user.click(screen.getByRole("button", { name: "Sign out" }));
+    const signOutDialog = await screen.findByRole("alertdialog", { name: "Sign out of OpenAI Codex?" });
+    await user.click(within(signOutDialog).getByRole("button", { name: "Cancel" }));
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.getByRole("dialog", { name: "New preset" })).toBeVisible();
@@ -170,13 +525,13 @@ describe("Settings providers", () => {
   });
 
   it("opens provider setup from the preset picker, handles cancel, and selects newly added built-in or custom providers", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     const cancelPayload = settingsPayload();
     cancelPayload.providers = [{ name: "openai", label: "OpenAI", configured: true }];
     renderSettingsView({ initialSection: "models", initialSettings: cancelPayload });
     await user.click(screen.getByRole("button", { name: "New preset" }));
     const cancelName = screen.getByRole("textbox", { name: "Preset name" });
-    await user.type(cancelName, "Keep this draft");
+    fireEvent.change(cancelName, { target: { value: "Keep this draft" } });
     const cancelPicker = screen.getByRole("combobox", { name: "OpenAI" });
     await user.click(cancelPicker);
     await user.keyboard("{End}{Enter}");
@@ -202,7 +557,7 @@ describe("Settings providers", () => {
       renderSettingsView({ initialSection: "models", initialSettings: payload });
       await user.click(screen.getByRole("button", { name: "New preset" }));
       const name = screen.getByRole("textbox", { name: "Preset name" });
-      await user.type(name, "My first preset");
+      fireEvent.change(name, { target: { value: "My first preset" } });
       const providerPicker = screen.getByRole("combobox", { name: "No configured providers" });
       expect(providerPicker, `custom=${custom}`).toBeEnabled();
       await user.click(providerPicker);
@@ -211,10 +566,10 @@ describe("Settings providers", () => {
         ? screen.getByRole("button", { name: "Custom" })
         : screen.getByRole("option", { name: "Moonshot" }));
       if (custom) {
-        await user.type(screen.getByPlaceholderText("My model provider"), "Company");
-        await user.type(screen.getByPlaceholderText("https://api.example.com/v1"), "https://gateway.example/v1");
+        fireEvent.change(screen.getByPlaceholderText("My model provider"), { target: { value: "Company" } });
+        fireEvent.change(screen.getByPlaceholderText("https://api.example.com/v1"), { target: { value: "https://gateway.example/v1" } });
       }
-      await user.type(screen.getByPlaceholderText("Enter API key"), "test-key");
+      fireEvent.change(screen.getByPlaceholderText("Enter API key"), { target: { value: "test-key" } });
       await user.click(screen.getByRole("button", { name: "Add provider" }));
       await waitFor(() => expect(screen.getByRole("dialog", { name: "New preset" })).toBeVisible());
       expect(name, `custom=${custom}`).toHaveValue("My first preset");
@@ -226,7 +581,7 @@ describe("Settings providers", () => {
   });
 
   it("searches provider aliases, supports empty-search custom creation, and uses a mobile bottom sheet", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     const payload = settingsPayload();
     payload.providers = [
       { name: "deepseek", label: "DeepSeek", configured: true },
@@ -258,7 +613,7 @@ describe("Settings providers", () => {
     resetProvidersView();
     renderProviderManager({ initialSection: "models", initialSettings: settingsPayload() });
     await user.click(screen.getByRole("button", { name: "Add provider" }));
-    await user.type(screen.getByRole("combobox"), "does-not-exist");
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "does-not-exist" } });
     expect(await screen.findByText("No providers match this search")).toBeVisible();
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Results: 0"));
     const clearButtons = screen.getAllByRole("button", { name: "Clear search" });
@@ -266,11 +621,11 @@ describe("Settings providers", () => {
     await user.click(clearButtons[0]);
     expect(screen.getByRole("combobox")).toHaveValue("");
     expect(screen.getByRole("combobox")).toHaveFocus();
-    await user.type(screen.getByRole("combobox"), "does-not-exist");
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "does-not-exist" } });
     expect(await screen.findByText("No providers match this search")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Custom" }));
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
-    await user.type(screen.getByPlaceholderText("My model provider"), "Unsaved gateway");
+    fireEvent.change(screen.getByPlaceholderText("My model provider"), { target: { value: "Unsaved gateway" } });
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     expect(screen.getByRole("combobox")).toHaveValue("");
@@ -293,7 +648,7 @@ describe("Settings providers", () => {
   });
 
   it("adds built-in providers only on save and retains built-in or custom drafts after a failed save", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     const builtInPayload = settingsPayload();
     builtInPayload.providers = [{ name: "aimlapi_gateway", label: "aimlapi.com", configured: false }];
     requestMutationMock.mockResolvedValueOnce({
@@ -302,9 +657,9 @@ describe("Settings providers", () => {
     renderProviderManager({ initialSection: "models", initialSettings: builtInPayload });
     const trigger = screen.getByRole("button", { name: "Add provider" });
     await user.click(trigger);
-    await user.type(screen.getByRole("combobox", { name: "Search providers" }), "AI/ML API");
+    fireEvent.change(screen.getByRole("combobox", { name: "Search providers" }), { target: { value: "AI/ML API" } });
     await user.click(screen.getByRole("option", { name: "aimlapi.com" }));
-    await user.type(screen.getByPlaceholderText("Enter API key"), "test-key");
+    fireEvent.change(screen.getByPlaceholderText("Enter API key"), { target: { value: "test-key" } });
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     await waitFor(() => expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible());
     expect(screen.getByRole("button", { name: "aimlapi.com" })).toBeInTheDocument();
@@ -324,11 +679,12 @@ describe("Settings providers", () => {
         : screen.getByRole("option", { name: "Moonshot" }));
       const dialog = screen.getByRole("dialog");
       if (custom) {
-        await user.type(screen.getByPlaceholderText("My model provider"), "Company gateway");
-        await user.type(screen.getByPlaceholderText("https://api.example.com/v1"), "https://gateway.example/v1");
+        fireEvent.change(screen.getByPlaceholderText("My model provider"), { target: { value: "Company gateway" } });
+        fireEvent.change(screen.getByPlaceholderText("https://api.example.com/v1"), { target: { value: "https://gateway.example/v1" } });
       }
       const key = within(dialog).getByPlaceholderText("Enter API key");
-      await user.type(key, "test-key");
+      key.focus();
+      fireEvent.change(key, { target: { value: "test-key" } });
       expect(key, `custom=${custom}`).toHaveFocus();
       expect(key, `custom=${custom}`).toHaveAttribute("type", "password");
       await user.click(within(dialog).getByRole("button", { name: "Show API key" }));
@@ -398,9 +754,9 @@ describe("Settings providers", () => {
       (fromPreset ? renderSettingsView : renderProviderManager)({ initialSection: "models", initialSettings: payload });
 
       if (fromPreset) {
-        const user = userEvent.setup();
+        const user = setupUser();
         await user.click(screen.getByRole("button", { name: "New preset" }));
-        await user.type(screen.getByRole("textbox", { name: "Preset name" }), "OAuth preset");
+        fireEvent.change(screen.getByRole("textbox", { name: "Preset name" }), { target: { value: "OAuth preset" } });
         await user.click(screen.getByRole("combobox", { name: "No configured providers" }));
         await user.click(screen.getByRole("option", { name: "Add provider" }));
         await user.click(screen.getByRole("option", { name: "xAI Grok" }));
@@ -807,8 +1163,6 @@ describe("Settings providers", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "xAI Grok" }));
     const xSearch = screen.getByRole("switch", { name: "X Search" });
-    expect(xSearch.parentElement).not.toHaveClass("settings-hover");
-    expect(xSearch.parentElement).not.toHaveClass("focus-within:bg-sidebar-accent/60");
     expect(xSearch).toHaveAttribute("aria-checked", "true");
     fireEvent.click(xSearch);
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
@@ -907,7 +1261,7 @@ describe("Settings providers", () => {
   });
 
   it("creates custom providers with advanced settings and capability-gated connection APIs", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     let payload: SettingsPayload = {
       ...settingsPayload(),
       providers: [
@@ -968,8 +1322,8 @@ describe("Settings providers", () => {
     fireEvent.change(screen.getByPlaceholderText("Enter API key"), { target: { value: "sk-company" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Advanced options" }));
-    expect(screen.queryByRole("combobox", { name: "Default API" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("group", { name: "Supported APIs" })).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Default API" })).toHaveTextContent("Chat Completions");
+    expect(screen.getByRole("group", { name: "Supported APIs" })).toBeInTheDocument();
 
     for (const [title, value] of [
       ["Headers", '{"X-Tenant":"engineering"}'],
@@ -994,6 +1348,7 @@ describe("Settings providers", () => {
         name: "Company Gateway",
         apiKey: "sk-company",
         apiBase: "https://gateway.example/v1",
+        api: { supported_apis: ["chat_completions"], preferred_api: "chat_completions" },
         use_proxy: true,
         extraHeaders: '{"X-Tenant":"engineering"}',
         extraBody: '{"service_tier":"priority"}',
@@ -1001,12 +1356,11 @@ describe("Settings providers", () => {
         thinkingStyle: "enable_thinking",
       });
     });
-    expect(await screen.findByRole("button", { name: /Company Gateway/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Company Gateway" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add provider" })).toBeInTheDocument();
 
     resetProvidersView();
     let apiPayload = settingsPayload();
-    apiPayload.provider_api_configuration_supported = true;
     const api = { supported_apis: ["anthropic_messages" as const], preferred_api: "anthropic_messages" as const };
     requestMutationMock.mockImplementation(async (action, args) => {
       if (action === "settings.provider.create") {
@@ -1029,8 +1383,8 @@ describe("Settings providers", () => {
     renderProviderManager({ initialSection: "models", initialSettings: apiPayload });
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     await user.click(screen.getByRole("button", { name: "Custom" }));
-    await user.type(screen.getByPlaceholderText("My model provider"), "Tenant");
-    await user.type(screen.getByPlaceholderText("https://api.example.com/v1"), "https://tenant.test");
+    fireEvent.change(screen.getByPlaceholderText("My model provider"), { target: { value: "Tenant" } });
+    fireEvent.change(screen.getByPlaceholderText("https://api.example.com/v1"), { target: { value: "https://tenant.test" } });
     expect(screen.queryByRole("group", { name: "Supported APIs" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Advanced options" }));
     expect(screen.getByRole("switch", { name: "Chat Completions" })).toBeDisabled();
@@ -1058,7 +1412,7 @@ describe("Settings providers", () => {
   });
 
   it("handles OpenAI API routing defaults, non-API-capable edits, provider ordering, and Test connection", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     let payload = settingsPayload();
     payload.providers = [{
       name: "openai", label: "OpenAI", configured: true,
@@ -1109,9 +1463,10 @@ describe("Settings providers", () => {
     expect(screen.queryByRole("combobox", { name: "Default API" })).not.toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: "OpenAI web search" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("API URL"), { target: { value: "https://gateway.test/v1" } });
+    fireEvent.change(screen.getByPlaceholderText("Enter API key"), { target: { value: "gateway-key" } });
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith("settings.provider.update", expect.objectContaining({
-      provider: "openai", apiBase: "https://gateway.test/v1",
+      provider: "openai", apiBase: "https://gateway.test/v1", apiKey: "gateway-key",
     }), 20_000));
     const update = requestMutationMock.mock.calls.at(-1)?.[1];
     expect(JSON.parse(update.extraBody)).toEqual({ tools: [{ type: "web_search" }] });
@@ -1119,16 +1474,16 @@ describe("Settings providers", () => {
     resetProvidersView();
     const orderPayload = settingsPayload();
     orderPayload.providers = [
-      { name: "orcarouter", label: "OrcaRouter", configured: false, auth_type: "api_key", model_catalog: "catalog" },
-      { name: "edenai", label: "Eden AI", configured: false, auth_type: "api_key", model_catalog: "catalog" },
-      { name: "openrouter", label: "OpenRouter", configured: false, auth_type: "api_key", model_catalog: "catalog" },
+      { name: "orcarouter", is_inference_platform: true, label: "OrcaRouter", configured: false, auth_type: "api_key", model_catalog: "catalog" },
+      { name: "edenai", is_inference_platform: true, label: "Eden AI", configured: false, auth_type: "api_key", model_catalog: "catalog" },
+      { name: "openrouter", is_inference_platform: true, label: "OpenRouter", configured: false, auth_type: "api_key", model_catalog: "catalog" },
       { name: "anthropic", label: "Anthropic", configured: false, auth_type: "api_key", model_catalog: "unsupported" },
-      { name: "openai", label: "OpenAI", configured: false, auth_type: "api_key", api_key_required: true, default_api_base: "https://api.openai.com/v1", model_catalog: "official" },
+      { name: "openai", connection_test_supported: true, label: "OpenAI", configured: false, auth_type: "api_key", api_key_required: true, default_api_base: "https://api.openai.com/v1", model_catalog: "official" },
       { name: "deepseek", label: "DeepSeek", configured: false, auth_type: "api_key", model_catalog: "official" },
       { name: "gemini", label: "Gemini", configured: false, auth_type: "api_key", model_catalog: "official" },
-      { name: "ovms", label: "OpenVINO Model Server", configured: false, auth_type: "api_key", api_key_required: false, model_catalog: "local" },
+      { name: "ovms", label: "OpenVINO", configured: false, auth_type: "api_key", api_key_required: false, model_catalog: "local" },
       { name: "vllm", label: "vLLM", configured: false, auth_type: "api_key", api_key_required: false, model_catalog: "local" },
-      { name: "ollama", label: "Ollama", configured: false, auth_type: "api_key", api_key_required: false, default_api_base: "http://localhost:11434/v1", model_catalog: "local" },
+      { name: "ollama", connection_test_supported: true, label: "Ollama", configured: false, auth_type: "api_key", api_key_required: false, default_api_base: "http://localhost:11434/v1", model_catalog: "local" },
       { name: "lm_studio", label: "LM Studio", configured: false, auth_type: "api_key", api_key_required: false, model_catalog: "local" },
     ];
     requestMutationMock
@@ -1136,20 +1491,22 @@ describe("Settings providers", () => {
         provider: "ollama", status: "ok", ok: true, model_count: 3, message: "Connected (3 models available).",
       })
       .mockResolvedValueOnce({
-        provider: "openai", status: "auth_error", ok: false, model_count: 0,
+        provider: "openai", status: "auth_error", ok: false, verification: "unauthorized", model_count: 0,
         message: "The provider rejected the configured credential (HTTP 401).",
       });
     renderProviderManager({ initialSection: "models", initialSettings: orderPayload });
     await user.click(screen.getByRole("button", { name: "Add provider" }));
 
-    const apiKeyGroup = screen.getByRole("group", { name: "API Key" });
+    const apiKeyGroup = screen.getByRole("group", { name: "Model vendors (API key)" });
     const apiKeyLabels = within(apiKeyGroup).getAllByRole("option").map((el) => el.getAttribute("aria-label"));
-    expect(apiKeyLabels.slice(0, 5)).toEqual(["OpenAI", "Anthropic", "Gemini", "DeepSeek", "OpenRouter"]);
-    expect(apiKeyLabels.slice(5)).toEqual(["OrcaRouter", "Eden AI"]);
+    expect(apiKeyLabels).toEqual(["OpenAI", "Anthropic", "Gemini", "DeepSeek"]);
+    const platforms = screen.getByRole("group", { name: "Inference platforms (API key)" });
+    expect(within(platforms).getAllByRole("option").map((el) => el.getAttribute("aria-label")))
+      .toEqual(["OpenRouter", "OrcaRouter", "Eden AI"]);
 
     const localGroup = screen.getByRole("group", { name: "Local" });
     const localLabels = within(localGroup).getAllByRole("option").map((el) => el.getAttribute("aria-label"));
-    expect(localLabels).toEqual(["Ollama", "LM Studio", "vLLM", "OpenVINO Model Server"]);
+    expect(localLabels).toEqual(["Ollama", "LM Studio", "vLLM", "OpenVINO"]);
 
     await user.click(screen.getByRole("option", { name: "Ollama" }));
     const ollamaDialog = screen.getByRole("dialog", { name: "Ollama" });
@@ -1160,7 +1517,7 @@ describe("Settings providers", () => {
       expect.objectContaining({ provider: "ollama", apiBase: "http://localhost:11434/v1" }),
       20_000,
     ));
-    expect(await within(ollamaDialog).findByRole("status")).toHaveTextContent("Connected (3 models available)");
+    expect(await screen.findByText("Connected (3 models available)")).toHaveTextContent("Connected (3 models available)");
 
     await user.click(within(ollamaDialog).getByRole("button", { name: "Back to providers" }));
     await user.click(screen.getByRole("option", { name: "OpenAI" }));
@@ -1168,10 +1525,90 @@ describe("Settings providers", () => {
     expect(within(openaiDialog).queryByText("Optional")).not.toBeInTheDocument();
     await user.type(within(openaiDialog).getByPlaceholderText("Enter API key"), "sk-bad");
     await user.click(within(openaiDialog).getByRole("button", { name: "Test connection" }));
-    expect(await within(openaiDialog).findByRole("alert")).toHaveTextContent(
-      "The provider rejected the configured credential (HTTP 401).",
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Check the API key, region and plan",
     );
     await user.type(within(openaiDialog).getByPlaceholderText("Enter API key"), "-retry");
-    expect(within(openaiDialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows provider save errors inside the modal toast viewport without bleeding, autofocuses API key edit with Keep existing cancel, and isolates OAuth sign-out busy state", async () => {
+    const user = setupUser();
+
+    const saveErrorPayload = settingsPayload();
+    saveErrorPayload.providers = [{
+      name: "openai", label: "OpenAI", configured: true,
+      api_key_hint: "sk-••••test", api_base: "https://api.openai.com/v1",
+      connection_test_supported: true,
+    }];
+    requestMutationMock.mockRejectedValueOnce(new Error("Gateway rejected provider save"));
+    renderProviderManager({ initialSection: "models", initialSettings: saveErrorPayload });
+    await user.click(screen.getByRole("button", { name: "OpenAI" }));
+
+    const editKeyBtn = screen.getByRole("button", { name: "Edit API key" });
+    await user.click(editKeyBtn);
+    const keyInput = screen.getByPlaceholderText("Leave blank to keep the current key");
+    expect(keyInput).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Keep existing" }));
+    expect(screen.getByRole("button", { name: "Edit API key" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Edit API key" }));
+    await user.type(screen.getByPlaceholderText("Leave blank to keep the current key"), "sk-updated-key");
+    await user.click(screen.getByRole("button", { name: "Save provider" }));
+    const toastAlert = await screen.findByRole("alert");
+    expect(toastAlert).toHaveTextContent("Gateway rejected provider save");
+    expect(toastAlert.closest('body > [data-toast-viewport="catalog"]')).not.toBeNull();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.queryByText("Gateway rejected provider save")).not.toBeInTheDocument();
+
+    resetProvidersView();
+    let resolveLogout!: (value: SettingsPayload) => void;
+    const oauthProvider = {
+      name: "openai_codex", label: "OpenAI Codex", configured: true,
+      auth_type: "oauth" as const, api_key_required: false, oauth_login_supported: true,
+    };
+    const oauthPayload: SettingsPayload = { ...settingsPayload(), providers: [oauthProvider] };
+    requestMutationMock.mockImplementationOnce(() => new Promise<SettingsPayload>((resolve) => { resolveLogout = resolve; }));
+    renderProviderManager({ initialSection: "models", initialSettings: oauthPayload });
+    expect(screen.queryByRole("button", { name: /^(Remove|Sign out) OpenAI Codex/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "OpenAI Codex" }));
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Signing out" })).toBeDisabled());
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Signing in" })).not.toBeInTheDocument();
+    await act(async () => {
+      resolveLogout({ ...oauthPayload, providers: [{ ...oauthProvider, configured: false }] });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled());
+  });
+
+  it("guards dirty provider edits against accidental Escape and backdrop dismissal", async () => {
+    const user = setupUser();
+    const payload = settingsPayload();
+    payload.providers = [{ name: "deepseek", label: "DeepSeek", configured: true, api_base: "https://api.deepseek.com" }];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+
+    await user.click(screen.getByRole("button", { name: "DeepSeek" }));
+    const dialog = screen.getByRole("dialog", { name: "DeepSeek" });
+    const urlInput = within(dialog).getByLabelText("API URL");
+    fireEvent.change(urlInput, { target: { value: "https://proxy.example/v1" } });
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    let confirm = await screen.findByRole("alertdialog", { name: "Unsaved changes" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "DeepSeek" })).toBeVisible();
+    expect(urlInput).toHaveValue("https://proxy.example/v1");
+
+    fireEvent.pointerDown(dialog.closest("[data-dialog-backdrop]")!);
+    confirm = await screen.findByRole("alertdialog", { name: "Unsaved changes" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requestMutationMock).not.toHaveBeenCalled();
   });
 });

@@ -10,7 +10,11 @@
     "pt-BR": "Troca a sessão ativa no modo TUI. Aceita formas canônica (channel:name#NN), WebUI (websocket:channel:name:NN) e simples (name#NN no canal atual).",
     "vi": "Chuyển phiên đang hoạt động ở chế độ TUI. Chấp nhận dạng chuẩn (channel:name#NN), WebUI (websocket:channel:name:NN) và dạng gọn (name#NN với kênh hiện tại).",
     "zh-CN": "在 TUI 模式下切换当前会话。接受规范形式 (channel:name#NN)、WebUI 形式 (websocket:channel:name:NN) 以及简写形式 (name#NN，使用当前通道)。",
-    "zh-TW": "在 TUI 模式下切換目前工作階段。接受正規格式 (channel:name#NN)、WebUI 格式 (websocket:channel:name:NN) 與簡易格式 (name#NN，使用目前通道)。"
+    "zh-TW": "在 TUI 模式下切換目前工作階段。接受正規格式 (channel:name#NN)、WebUI 格式 (websocket:channel:name:NN) 與簡易格式 (name#NN，使用目前通道)。",
+    "pl": "Przełącz aktywną sesję w trybie TUI. Przyjmuje formy kanoniczne (channel:name#NN), WebUI (websocket:channel:name:NN) oraz skrócone (name#NN z bieżącym kanałem).",
+    "ru": "Переключить активную сессию в режиме TUI. Допустимы каноническая (channel:name#NN), WebUI (websocket:channel:name:NN) и краткая (name#NN с текущим каналом) формы.",
+    "sv": "Växla aktiv session i TUI-läge. Accepterar kanonisk (channel:name#NN), WebUI (websocket:channel:name:NN) och bar (name#NN med aktuell kanal) form.",
+    "lv": "Pārslēgt aktīvo sesiju TUI režīmā. Pieņem kanonisko (channel:name#NN), WebUI (websocket:channel:name:NN) un vienkāršo (name#NN ar pašreizējo kanālu) formu."
   },
   "palette.handler.title": {
     "en": "Switch session",
@@ -23,7 +27,11 @@
     "pt-BR": "Trocar sessão",
     "vi": "Chuyển phiên",
     "zh-CN": "切换会话",
-    "zh-TW": "切換工作階段"
+    "zh-TW": "切換工作階段",
+    "pl": "Przełącz sesję",
+    "ru": "Переключить сессию",
+    "sv": "Växla session",
+    "lv": "Pārslēgt sesiju"
   },
   "palette.pack-list.description": {
     "en": "List all session packs.",
@@ -36,7 +44,11 @@
     "pt-BR": "Lista todos os pacotes de sessões.",
     "vi": "Liệt kê mọi gói phiên.",
     "zh-CN": "列出所有会话包。",
-    "zh-TW": "列出所有工作階段套件。"
+    "zh-TW": "列出所有工作階段套件。",
+    "pl": "Wyświetl wszystkie pakiety sesji.",
+    "ru": "Показать все пакеты сессий.",
+    "sv": "Lista alla sessionspaket.",
+    "lv": "Uzskaitīt visas sesiju pakotnes."
   },
   "palette.pack-list.title": {
     "en": "List packs",
@@ -49,7 +61,11 @@
     "pt-BR": "Listar pacotes",
     "vi": "Danh sách gói",
     "zh-CN": "会话包列表",
-    "zh-TW": "套件清單"
+    "zh-TW": "套件清單",
+    "pl": "Lista pakietów",
+    "ru": "Список пакетов",
+    "sv": "Paketlista",
+    "lv": "Pakotņu saraksts"
   },
   "palette.pack-search.description": {
     "en": "Search across all session packs.",
@@ -62,7 +78,11 @@
     "pt-BR": "Pesquisa em todos os pacotes de sessões.",
     "vi": "Tìm kiếm trong mọi gói phiên.",
     "zh-CN": "在所有会话包中搜索。",
-    "zh-TW": "在所有工作階段套件中搜尋。"
+    "zh-TW": "在所有工作階段套件中搜尋。",
+    "pl": "Szukaj we wszystkich pakietach sesji.",
+    "ru": "Поиск по всем пакетам сессий.",
+    "sv": "Sök i alla sessionspaket.",
+    "lv": "Meklēt visās sesiju pakotnēs."
   },
   "palette.pack-search.title": {
     "en": "Search packs",
@@ -75,7 +95,11 @@
     "pt-BR": "Buscar pacotes",
     "vi": "Tìm trong gói",
     "zh-CN": "搜索会话包",
-    "zh-TW": "搜尋工作階段套件"
+    "zh-TW": "搜尋工作階段套件",
+    "pl": "Szukaj w pakietach",
+    "ru": "Поиск в пакетах",
+    "sv": "Sök i paket",
+    "lv": "Meklēt pakotnēs"
   },
   "palette.pack-summarize.description": {
     "en": "Generate or refresh a session pack summary.",
@@ -88,7 +112,11 @@
     "pt-BR": "Gera ou atualiza o resumo de um pacote de sessões.",
     "vi": "Tạo hoặc làm mới bản tóm tắt gói phiên.",
     "zh-CN": "生成或刷新会话包摘要。",
-    "zh-TW": "產生或重新整理工作階段套件摘要。"
+    "zh-TW": "產生或重新整理工作階段套件摘要。",
+    "pl": "Wygeneruj lub odśwież podsumowanie pakietu sesji.",
+    "ru": "Создать или обновить сводку пакета сессий.",
+    "sv": "Generera eller uppdatera en sessionspaketsammanfattning.",
+    "lv": "Ģenerēt vai atjaunināt sesiju pakotnes kopsavilkumu."
   },
   "palette.pack-summarize.title": {
     "en": "Summarize pack",
@@ -101,7 +129,11 @@
     "pt-BR": "Resumir pacote",
     "vi": "Tóm tắt gói",
     "zh-CN": "总结会话包",
-    "zh-TW": "摘要工作階段套件"
+    "zh-TW": "摘要工作階段套件",
+    "pl": "Podsumuj pakiet",
+    "ru": "Сводка пакета",
+    "sv": "Sammanfatta paket",
+    "lv": "Kopsavilkums"
   },
   "palette.pack.description": {
     "en": "Create or switch to a topic-based session pack.",
@@ -114,7 +146,11 @@
     "pt-BR": "Cria ou alterna para um pacote de sessões por tópico.",
     "vi": "Tạo hoặc chuyển sang gói phiên theo chủ đề.",
     "zh-CN": "创建或切换到按主题组织的会话包。",
-    "zh-TW": "建立或切換依主題分組的工作階段套件。"
+    "zh-TW": "建立或切換依主題分組的工作階段套件。",
+    "pl": "Utwórz lub przełącz na pakiet sesji zorganizowany wokół tematu.",
+    "ru": "Создать пакет сессий по теме или переключиться на него.",
+    "sv": "Skapa eller växla till ett topic-baserat sessionspaket.",
+    "lv": "Izveidot vai pārslēgties uz tēmu balstītu sesiju pakotni."
   },
   "palette.pack.title": {
     "en": "Session pack",
@@ -127,7 +163,11 @@
     "pt-BR": "Pacote de sessão",
     "vi": "Gói phiên",
     "zh-CN": "会话包",
-    "zh-TW": "工作階段套件"
+    "zh-TW": "工作階段套件",
+    "pl": "Pakiet sesji",
+    "ru": "Пакет сессий",
+    "sv": "Sessionspaket",
+    "lv": "Sesiju pakotne"
   },
   "palette.prompt-list.description": {
     "en": "List all launchable prompts under the workspace prompts folder.",
@@ -140,7 +180,11 @@
     "pt-BR": "Lista todos os prompts disponíveis na pasta prompts do espaço de trabalho.",
     "vi": "Liệt kê mọi lời nhắc có thể chạy trong thư mục prompts của workspace.",
     "zh-CN": "列出工作区 prompts 文件夹下所有可启动的提示词。",
-    "zh-TW": "列出工作區 prompts 資料夾下所有可啟動的提示詞。"
+    "zh-TW": "列出工作區 prompts 資料夾下所有可啟動的提示詞。",
+    "pl": "Wyświetl wszystkie uruchamialne prompty w folderze prompts obszaru roboczego.",
+    "ru": "Показать все запускаемые промпты в папке prompts рабочего пространства.",
+    "sv": "Lista alla körbara prompts under arbetsytans prompts-mapp.",
+    "lv": "Uzskaitīt visus palaižamos promptus darbvietas prompts mapē."
   },
   "palette.prompt-list.title": {
     "en": "List prompts",
@@ -153,7 +197,11 @@
     "pt-BR": "Listar prompts",
     "vi": "Danh sách lời nhắc",
     "zh-CN": "提示词列表",
-    "zh-TW": "提示詞清單"
+    "zh-TW": "提示詞清單",
+    "pl": "Lista promptów",
+    "ru": "Список промптов",
+    "sv": "Promptlista",
+    "lv": "Promptu saraksts"
   },
   "palette.prompt.description": {
     "en": "Launch a saved prompt from prompts/<name>.md as an agent turn.",
@@ -166,7 +214,11 @@
     "pt-BR": "Inicia um prompt salvo em prompts/<name>.md como turno do agente.",
     "vi": "Chạy lời nhắc đã lưu từ prompts/<name>.md dưới một lượt của agent.",
     "zh-CN": "将 prompts/<name>.md 中保存的提示词作为一轮智能体运行启动。",
-    "zh-TW": "將 prompts/<name>.md 中儲存的提示詞作為一輪智慧體執行啟動。"
+    "zh-TW": "將 prompts/<name>.md 中儲存的提示詞作為一輪智慧體執行啟動。",
+    "pl": "Uruchom zapisany prompt z prompts/<name>.md jako turę agenta.",
+    "ru": "Запустить сохранённый промпт из prompts/<name>.md как ход агента.",
+    "sv": "Kör en sparad prompt från prompts/<name>.md som ett agent-tur.",
+    "lv": "Palaist saglabātu promptu no prompts/<name>.md kā aģenta gājienu."
   },
   "palette.prompt.title": {
     "en": "Launch prompt",
@@ -179,6 +231,10 @@
     "pt-BR": "Iniciar prompt",
     "vi": "Chạy lời nhắc",
     "zh-CN": "启动提示词",
-    "zh-TW": "啟動提示詞"
+    "zh-TW": "啟動提示詞",
+    "pl": "Uruchom prompt",
+    "ru": "Запустить промпт",
+    "sv": "Kör prompt",
+    "lv": "Palaist promptu"
   }
 }

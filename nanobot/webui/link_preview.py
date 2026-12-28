@@ -1,5 +1,3 @@
-"""Read-only WebUI previews. Only bounded text and re-encoded pixels leave the gateway."""
-
 from __future__ import annotations
 
 import asyncio
@@ -19,7 +17,7 @@ from PIL import Image
 from nanobot.execution.http import open_redirected_get
 from nanobot.security.network import PinnedDNSAsyncTransport, PublicProxyTransport
 from nanobot.webui.gateway_tokens import GatewayTokenStore
-from nanobot.webui.http_utils import bearer_token, trusted_proxy_peer
+from nanobot.webui.http_utils import bearer_token, read_bounded_json_body, trusted_proxy_peer
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Collection
@@ -100,7 +98,7 @@ async def _read_metadata(client: httpx.AsyncClient, url: str) -> tuple[httpx.URL
         parser = _Metadata()
         encoding = response.encoding or "utf-8"
         try:
-            b" ".decode(encoding, errors="replace")  # Reject non-text codecs before creating a stream decoder.
+            b" ".decode(encoding, errors="replace")
         except (LookupError, UnicodeError):
             encoding = "utf-8"
         decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
@@ -132,10 +130,10 @@ def _thumbnail(data: bytes, mime: str) -> str:
             raise ValueError("Too many pixels")
         source.thumbnail((640, 400))
         frame = source.convert("RGB")
-    frame.info.clear()  # Discard EXIF/ICC/animation and all original payload bytes.
+    frame.info.clear()
     output = io.BytesIO()
     frame.save(output, format="JPEG", quality=82)
-    if output.tell() > 192 * 1024:  # At most 256 KiB after base64 encoding.
+    if output.tell() > 192 * 1024:
         raise ValueError("Thumbnail exceeds output budget")
     return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
 
@@ -160,19 +158,12 @@ async def fetch_link_preview(url: str, *, proxy: str | None = None) -> dict[str,
                     image = urljoin(urljoin(str(page), metadata.base), image)
                     preview["image"] = await _read_thumbnail(client, image)
             except (ValueError, httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError, Image.DecompressionBombError):
-                pass  # An unavailable or unsafe thumbnail does not invalidate text metadata.
+                pass
         return preview
 
 
 async def read_preview_request(request: web.BaseRequest) -> bytes:
-    if request.content_type != "application/json":
-        raise web.HTTPUnsupportedMediaType()
-    size = request.content_length
-    if (size is None or not 0 < size <= _MAX_REQUEST_BYTES or request.headers.get("Content-Encoding")
-            or request.headers.get("Transfer-Encoding") or request.headers.get("Expect")):
-        raise web.HTTPBadRequest(text="Invalid preview request framing")
-    async with asyncio.timeout(4):
-        return await request.content.readexactly(size)
+    return await read_bounded_json_body(request, _MAX_REQUEST_BYTES)
 
 
 class LinkPreviewHTTP:

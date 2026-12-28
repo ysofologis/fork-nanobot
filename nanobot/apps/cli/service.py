@@ -20,6 +20,7 @@ import httpx
 from loguru import logger
 
 from nanobot.agent.skill_metadata import parse_skill_metadata, valid_skill_metadata
+from nanobot.apps.cli.discovery import catalog_command_available, invalidate_catalog_commands
 from nanobot.apps.protocol import app_manifest, compact_dict
 from nanobot.config.paths import get_runtime_subdir
 from nanobot.installation_receipt import application_package_blocked_reason
@@ -80,8 +81,6 @@ _ARTIFACT_IGNORE_DIRS = frozenset({
 
 
 class CliAppError(ValueError):
-    """User-facing CLI Apps failure."""
-
     def __init__(self, message: str, *, status: int = 400) -> None:
         super().__init__(message)
         self.message = message
@@ -90,8 +89,6 @@ class CliAppError(ValueError):
 
 @dataclass(slots=True)
 class CliAppsRuntimeConfig:
-    """Runtime knobs for CLI Apps."""
-
     install_timeout: int = 300
     run_timeout: int = 60
     catalog_ttl_seconds: int = 3600
@@ -224,7 +221,6 @@ def _plugin_skill_relative_path(name: str) -> str:
 
 
 def cli_app_skill_relative_path(workspace: Path, name: str) -> str:
-    """Return a CLI App's skill path, including the legacy location."""
     canonical = _plugin_skill_relative_path(name)
     legacy = f"skills/{_skill_name(name, legacy=True)}/SKILL.md"
     if not (workspace / canonical).is_file() and (workspace / legacy).is_file():
@@ -421,8 +417,6 @@ def _catalog_description(app: dict[str, Any]) -> str:
 
 
 class CliAppManager:
-    """Manage CLI-Anything registry entries and local install state."""
-
     def __init__(
         self,
         *,
@@ -461,20 +455,18 @@ class CliAppManager:
 
     def _save_installed(self, installed: dict[str, Any]) -> None:
         _write_json(self.installed_path, {"schema_version": 1, "apps": installed})
+        invalidate_catalog_commands()
 
     def installed_names(self) -> list[str]:
-        """Return registry names explicitly installed through CLI Apps."""
         return sorted(str(name) for name in self._load_installed())
 
     def managed_plugin_owners(self) -> dict[Path, str]:
-        """Map the plugin directories managed by installed CLI Apps to their owners."""
         return {
             (self.workspace / _plugin_skill_relative_path(name)).parents[2].resolve(): name
             for name in self.installed_names()
         }
 
     def installed_skill_aliases(self) -> dict[str, str]:
-        """Map pre-plugin CLI App skill names to their portable identities."""
         aliases: dict[str, str] = {}
         for name in self.installed_names():
             legacy = _skill_name(name, legacy=True)
@@ -609,7 +601,6 @@ class CliAppManager:
         raise CliAppError(f"CLI app '{name}' not found", status=404)
 
     def mentioned_installed_apps(self, text: str) -> list[dict[str, str]]:
-        """Return installed CLI Apps referenced as ``@name`` in user text."""
         if "@" not in text:
             return []
         installed = self._load_installed()
@@ -666,7 +657,7 @@ class CliAppManager:
         strategy = self._strategy(app)
         install_supported = self._install_supported(app, strategy)
         is_installed = name in installed
-        available = bool(entry_point and shutil.which(entry_point))
+        available = bool(entry_point and catalog_command_available(entry_point))
         if is_installed and available:
             status = "installed"
         elif is_installed:
@@ -703,7 +694,8 @@ class CliAppManager:
         elif strategy in {"pip", "brew", "uv"}:
             try:
                 if strategy == "pip":
-                    uninstall = self._pip_uninstall_argv(app)
+                    can_uninstall = self._pip_available() or catalog_command_available("uv")
+                    uninstall = self._pip_uninstall_packages(app) if can_uninstall else None
                 else:
                     uninstall = self._argv_for_action(app, "uninstall")
             except CliAppError:
@@ -837,7 +829,6 @@ class CliAppManager:
 
     @staticmethod
     def _pip_available() -> bool:
-        """Return True if pip is importable for the current interpreter."""
         from importlib.util import find_spec
 
         return find_spec("pip") is not None
@@ -873,18 +864,23 @@ class CliAppManager:
             prefix = ["uv", "pip", "uninstall", "--python", sys.executable]
         else:
             raise CliAppError("pip is not available and uv is not installed")
+        return prefix + self._pip_uninstall_packages(app, installed_entry)
+
+    def _pip_uninstall_packages(
+        self, app: dict[str, Any], installed_entry: dict[str, Any] | None = None,
+    ) -> list[str]:
         distribution = str((installed_entry or {}).get("pip_distribution") or "").strip()
         if distribution:
-            return [*prefix, distribution]
+            return [distribution]
         uninstall_cmd = str(app.get("uninstall_cmd") or "")
         packages = _pip_uninstall_args_from_command(uninstall_cmd)
         if packages:
-            return [*prefix, *packages]
+            return packages
         package = str(app.get("pip_package") or "").strip() or self._pip_package_from_install(app)
         if not package:
             entry_point = str(app.get("entry_point") or "").strip()
             package = entry_point if entry_point.startswith("cli-anything-") else f"cli-anything-{_brand_key(str(app['name']))}"
-        return [*prefix, package]
+        return [package]
 
     def _npm_argv(self, app: dict[str, Any], action: str) -> list[str]:
         npm = shutil.which("npm")
@@ -975,7 +971,6 @@ class CliAppManager:
         if strategy == "uv":
             key = {"install": "install_cmd", "update": "update_cmd", "uninstall": "uninstall_cmd"}[action]
             argv = self._split_safe_command(app, key, "uv")
-            # uv tool owns a separate environment. Other uv recipes can target this Python.
             isolated_tool = argv[1:3] in (["tool", "install"], ["tool", "upgrade"], ["tool", "uninstall"])
             if not isolated_tool and (reason := application_package_blocked_reason()):
                 raise CliAppError(reason, status=409)
@@ -985,11 +980,6 @@ class CliAppManager:
         raise CliAppError("this CLI app uses an unsupported install strategy")
 
     def _subprocess_env(self) -> dict[str, str]:
-        """Minimal env for CLI app subprocesses — no API keys or secrets.
-
-        Uses an explicit allowlist so installed apps cannot read
-        provider credentials from the parent process environment.
-        """
         if sys.platform == "win32":
             sr = os.environ.get("SYSTEMROOT", r"C:\Windows")
             env = {
@@ -1012,7 +1002,6 @@ class CliAppManager:
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONUNBUFFERED": "1",
         }
-        # Desktop CLIs use this directory to locate the running application.
         if "XDG_RUNTIME_DIR" in os.environ:
             env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
         return env
@@ -1132,7 +1121,7 @@ Use the `run_cli_app` tool with `name="{name}"` for command execution. Do not in
                     return "".join(lines[: index + 1]) + "\n" + note + "\n" + "".join(lines[index + 1 :])
         return note + "\n" + content
 
-    def install_skill(self, app: dict[str, Any]) -> Path:
+    def install_skill(self, app: dict[str, Any]) -> None:
         name = str(app["name"])
         path = self.workspace / _plugin_skill_relative_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1150,7 +1139,6 @@ Use the `run_cli_app` tool with `name="{name}"` for command execution. Do not in
         legacy_dir = self.workspace / "skills" / _skill_name(str(app["name"]), legacy=True)
         if legacy_dir.is_dir():
             shutil.rmtree(legacy_dir)
-        return path
 
     def remove_skill(self, name: str) -> None:
         plugin_root = (self.workspace / _plugin_skill_relative_path(name)).parents[2]
@@ -1255,6 +1243,7 @@ Use the `run_cli_app` tool with `name="{name}"` for command execution. Do not in
                     f"Uninstall for {app['display_name']} completed, but {reason}, "
                     "so nanobot kept it installed."
                 )
+                invalidate_catalog_commands()
                 return self.payload() | {
                     "last_action": {
                         "ok": False,

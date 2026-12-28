@@ -4,7 +4,7 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable
 from types import FrameType
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import typer
 from rich.console import Console
@@ -18,7 +18,9 @@ from nanobot.cli.runtime_config import (
     _print_agent_start_error,
     resolve_launch_selectors,
 )
-from nanobot.config.schema import Config
+
+if TYPE_CHECKING:
+    from nanobot.config.schema import Config
 
 console = Console()
 
@@ -35,7 +37,6 @@ _CLASSIC_DEPENDENCIES = {
 
 
 def __getattr__(name: str) -> Any:
-    """Preserve patchable classic-agent symbols without loading them for the TUI."""
     dependency = _CLASSIC_DEPENDENCIES.get(name)
     if dependency is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -49,6 +50,10 @@ def _classic_dependency(name: str) -> Any:
     if name in globals():
         return globals()[name]
     return __getattr__(name)
+
+
+def _interactive_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def agent(
@@ -77,13 +82,26 @@ def agent(
         "--theme",
         help="Terminal UI appearance: auto, dark, or light",
     ),
+    open_view: Annotated[
+        str | None,
+        typer.Option("--open", help="Open a native TUI view on startup (config)"),
+    ] = None,
 ):
     """Chat in the terminal or send one message non-interactively."""
-    config, workspace = resolve_launch_selectors(config, workspace)
-    runtime_config = _load_runtime_config(config, workspace)
     theme = theme.strip().lower()
     if theme not in {"auto", "dark", "light"}:
         raise typer.BadParameter("must be auto, dark, or light", param_hint="--theme")
+    initial_view: Literal["config"] | None = None
+    if open_view is not None:
+        normalized_open = open_view.strip().lower()
+        if normalized_open != "config":
+            raise typer.BadParameter("must be config", param_hint="--open")
+        initial_view = "config"
+        if message is not None or classic:
+            raise typer.BadParameter(
+                "--open requires the native TUI and cannot be combined with --message or --classic",
+                param_hint="--open",
+            )
     native_tui = message is None and not classic
 
     # Normalise -s/--session input to its canonical form for the
@@ -105,10 +123,20 @@ def agent(
             raise typer.BadParameter(str(exc), param_hint="--session") from exc
         session_id = _target.session_key
     if native_tui:
-        from nanobot.cli.tui_launcher import TuiSessionError, TuiUnavailableError, launch_tui
-        from nanobot.config.loader import get_config_path
+        from contextlib import ExitStack
 
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
+        from nanobot.cli.tui_launcher import TuiSessionError, TuiUnavailableError, launch_tui
+        from nanobot.cli.webui_support import (
+            _resolve_webui_config_path,
+            home_setup_lock,
+            prepare_local_gateway_profile,
+        )
+        from nanobot.config.home import get_selected_home_path
+        from nanobot.config.loader import get_config_path
+        from nanobot.gateway import GatewayInstance, GatewayRuntime
+        from nanobot.providers import langfuse
+
+        if not _interactive_terminal():
             raise typer.BadParameter(
                 "the native TUI requires an interactive terminal; use --message for "
                 "one-shot input or --classic for the legacy prompt",
@@ -118,14 +146,62 @@ def agent(
             raise typer.BadParameter("--no-markdown requires --classic", param_hint="--no-markdown")
         if logs:
             raise typer.BadParameter("--logs requires --classic", param_hint="--logs")
+
+        if config is None:
+            home = get_selected_home_path()
+            with ExitStack() as stack:
+                if home is not None:
+                    initial_instance = GatewayInstance.resolve(
+                        config_path=get_config_path(),
+                        workspace=workspace,
+                    )
+                    home_runtime = GatewayRuntime(paths=initial_instance.paths)
+                    stack.enter_context(home_setup_lock(home_runtime))
+                    status = home_runtime.status()
+                    live = (status.config_path, status.workspace) if status.running else None
+                    config, workspace = resolve_launch_selectors(config, workspace, live=live)
+                    target_config_path = _resolve_webui_config_path(config)
+                else:
+                    config, workspace = resolve_launch_selectors(config, workspace)
+                    target_config_path = get_config_path()
+
+                if not target_config_path.exists():
+                    prepared = prepare_local_gateway_profile(
+                        target_config_path,
+                        workspace=workspace,
+                        home=home,
+                        persist_workspace=False,
+                        yes=True,
+                        retry_subcommand="agent",
+                    )
+                    runtime_config = prepared.runtime_config
+                    langfuse.enabled = runtime_config.agents.defaults.langfuse_enabled
+                    if initial_view is None and prepared.created_config and session_id is None:
+                        initial_view = "config"
+                else:
+                    runtime_config = _load_runtime_config(config, workspace)
+        else:
+            config, workspace = resolve_launch_selectors(config, workspace)
+            runtime_config = _load_runtime_config(config, workspace)
+
         try:
-            exit_code = launch_tui(
-                runtime_config,
-                config_path=get_config_path().resolve(strict=False),
-                workspace_override=workspace,
-                session_id=session_id,
-                theme=theme,
-            )
+            if initial_view is not None:
+                exit_code = launch_tui(
+                    runtime_config,
+                    config_path=get_config_path().resolve(strict=False),
+                    workspace_override=workspace,
+                    session_id=session_id,
+                    theme=theme,
+                    initial_view=initial_view,
+                )
+            else:
+                exit_code = launch_tui(
+                    runtime_config,
+                    config_path=get_config_path().resolve(strict=False),
+                    workspace_override=workspace,
+                    session_id=session_id,
+                    theme=theme,
+                )
         except TuiSessionError as exc:
             raise typer.BadParameter(str(exc), param_hint="--session") from exc
         except TuiUnavailableError as exc:
@@ -136,6 +212,9 @@ def agent(
             if exit_code:
                 raise typer.Exit(exit_code)
             return
+
+    config, workspace = resolve_launch_selectors(config, workspace)
+    runtime_config = _load_runtime_config(config, workspace)
 
     from nanobot.config.home import get_home_path
     from nanobot.config.loader import get_config_path
@@ -148,12 +227,13 @@ def agent(
         _run_classic(runtime_config, message=message, session_id=session_id, markdown=markdown, logs=logs)
 
 
-def _run_classic(runtime_config: Config, *, message: str | None, session_id: str | None,
+def _run_classic(runtime_config: "Config", *, message: str | None, session_id: str | None,
                  markdown: bool, logs: bool) -> None:
     from nanobot.agent.hooks import create_file_edit_activity_hook
     from nanobot.agent.tools.image_generation import register_image_generation_tool
     from nanobot.agent.tools.mcp import MCPProvider
     from nanobot.agent.tools.registry import ToolRegistry
+    from nanobot.agent.turn_delivery import failure_notice_for_exception
     from nanobot.bus.outbound_events import (
         CommandResultEvent,
         StreamDeltaEvent,
@@ -165,7 +245,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
     from nanobot.channels.reply_formats import TERMINAL
     from nanobot.channels.turn_notices import turn_failure_notice_text
     from nanobot.cli import terminal as cli_terminal
-    from nanobot.cli.stream import ThinkingSpinner
     from nanobot.command.results import as_text_message
     from nanobot.cron.service import CronService
     from nanobot.prompt_assembly import build_context_builder
@@ -195,7 +274,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
 
     bus = MessageBus()
 
-    # Preserve existing single-workspace installs, but keep custom workspaces clean.
     if is_default_workspace(runtime_config.workspace_path):
         _migrate_cron_store(runtime_config)
 
@@ -235,8 +313,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
         finally:
             await mcp_provider.aclose()
 
-    _thinking: ThinkingSpinner | None = None
-
     def _make_progress(
         renderer: Any | None = None,
     ) -> Callable[..., Awaitable[None]]:
@@ -256,7 +332,7 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                 if not ch.show_reasoning:
                     reasoning_buffer.clear()
                 else:
-                    cli_terminal._flush_cli_reasoning(reasoning_buffer, _thinking, renderer)
+                    cli_terminal._flush_cli_reasoning(reasoning_buffer, renderer)
                 return
 
             if reasoning:
@@ -265,7 +341,7 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                     return
                 text = reasoning_buffer.add(content)
                 if text:
-                    cli_terminal._print_cli_reasoning(text, _thinking, renderer)
+                    cli_terminal._print_cli_reasoning(text, renderer)
                 return
             if tool_hint and not ch.send_tool_hints:
                 return
@@ -275,7 +351,7 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                 content = format_tool_event_hints(
                     tool_events, max_length=runtime_config.agents.defaults.tool_hint_max_length,
                 )
-            cli_terminal._print_cli_progress_line(content, _thinking, renderer)
+            cli_terminal._print_cli_progress_line(content, renderer)
 
         return _cli_progress
 
@@ -296,10 +372,9 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                         on_stream=renderer.on_delta,
                         on_stream_end=renderer.on_end,
                     )
-                except Exception:
-                    # Unlike a bus turn, direct execution can raise before returning a notice.
+                except Exception as exc:
                     await renderer.close()
-                    console.print(turn_failure_notice_text(TurnFailureNotice(failure_kind="internal")))
+                    console.print(turn_failure_notice_text(failure_notice_for_exception(exc)))
                     raise typer.Exit(1) from None
                 if response is not None and isinstance(response.event, TurnFailureNotice):
                     await renderer.close()
@@ -345,11 +420,8 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
             sys.exit(0)
 
         signal.signal(signal.SIGTERM, _handle_signal)
-        # SIGHUP is not available on Windows
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, _handle_signal)
-        # Ignore SIGPIPE to prevent silent process termination when writing to closed pipes
-        # SIGPIPE is not available on Windows
         if hasattr(signal, "SIGPIPE"):
             signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
@@ -440,7 +512,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
 
                         if await cli_terminal._maybe_print_interactive_progress(
                             msg,
-                            None,
                             runtime_config.channels,
                             renderer,
                             reasoning_buffer,
@@ -483,8 +554,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                             channel=cli_channel, chat_id=cli_chat_id, sender_id="user",
                             content="/stop", metadata={"_classic_interrupt": True},
                         ))
-                        # A final reply can race the interrupt. Wait for /stop itself
-                        # before accepting input so it cannot cancel the next turn.
                         await stop_done.wait()
                     return interrupts
                 finally:
@@ -496,7 +565,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                 while True:
                     try:
                         cli_terminal._flush_pending_tty_input()
-                        # Stop spinner before user input to avoid prompt_toolkit conflicts
                         if renderer:
                             renderer.stop_for_input()
                         user_input = _sanitize_surrogates(

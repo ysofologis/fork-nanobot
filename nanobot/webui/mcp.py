@@ -1,5 +1,3 @@
-"""Gateway-owned MCP operations. No listener, subprocess, or model-supplied routing."""
-
 from __future__ import annotations
 
 from copy import deepcopy
@@ -25,7 +23,7 @@ from nanobot.webui.title_context import (
 if TYPE_CHECKING:
     from mcp.server import Server
 
-_SERVER_INSTRUCTIONS = "Operations on the current saved WebUI chat."
+_SERVER_DESCRIPTION = "Operations on the current saved WebUI chat."
 _RENAME_TOOL_NAME = "rename_session"
 _RENAME_DESCRIPTION = "Set a short sidebar title for the current saved WebUI chat."
 _RENAME_SCHEMA: dict[str, Any] = {
@@ -42,7 +40,7 @@ def create_nanobot_op_server(sessions: SessionManager, bus: MessageBus) -> Serve
     from mcp import types
     from mcp.server import Server
 
-    server = Server(NANOBOT_OP_SERVER, instructions=_SERVER_INSTRUCTIONS)
+    server = Server(NANOBOT_OP_SERVER)
     rename = types.Tool(
         name=_RENAME_TOOL_NAME,
         description=_RENAME_DESCRIPTION,
@@ -71,7 +69,7 @@ def create_nanobot_op_server(sessions: SessionManager, bus: MessageBus) -> Serve
 
 class _RenameSessionTool(MCPTool):
     def __init__(self, sessions: SessionManager, bus: MessageBus, provider: RuntimeContextProvider) -> None:
-        self.server_info = MCPServerInfo(NANOBOT_OP_SERVER, instructions=_SERVER_INSTRUCTIONS)
+        self.server_info = MCPServerInfo(NANOBOT_OP_SERVER, description=_SERVER_DESCRIPTION)
         self._sessions = sessions
         self._bus = bus
         self._server: Server | None = None
@@ -101,8 +99,6 @@ class _RenameSessionTool(MCPTool):
 
         if self._server is None:
             self._server = create_nanobot_op_server(self._sessions, self._bus)
-        # A call-scoped memory session inherits the caller's ContextVar. A shared
-        # server task would instead retain the context that opened the transport.
         async with create_connected_server_and_client_session(self._server) as client:
             result = await client.call_tool(_RENAME_TOOL_NAME, arguments=kwargs)
         text = "\n".join(block.text for block in result.content if isinstance(block, types.TextContent))

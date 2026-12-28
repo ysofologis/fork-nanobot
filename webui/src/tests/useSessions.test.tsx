@@ -2,11 +2,13 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useSessionHistory } from "@/hooks/useSessionHistory";
+import { ClientRunLedger } from "../../../packages/client-core/client-run-ledger";
+import { useNanobotStream } from "@/hooks/useNanobotStream";
 import { useSessions } from "@/hooks/useSessions";
 import * as api from "@/lib/api";
-import { webuiThreadCache } from "@/lib/webui-thread-cache";
-import { activateReloadCache, clearReloadCache, writeReloadCache } from "@/lib/reload-cache";
+import { createSessionCatalog } from "@/lib/session-catalog";
+import { WebuiThreadCache } from "@/lib/webui-thread-cache";
+import { ReloadCache, readReloadSessions } from "@/lib/reload-cache";
 import { ClientProvider } from "@/providers/ClientProvider";
 import { canonicalThreadPayload } from "./thread-test-payload";
 import type { WebuiThreadPersistedPayload } from "@/lib/types";
@@ -21,13 +23,24 @@ vi.mock("@/lib/api", async (importOriginal) => {
   };
 });
 
-function fakeClient() {
+function useHistoryOnly(key: string | null) {
+  const { messages, messagesKey, messagesReady, history, refreshHistory, loadOlder } = useNanobotStream(
+    null, undefined, false, undefined, undefined, undefined, { key },
+  );
+  return { messages, messagesKey, messagesReady, ...history, refresh: refreshHistory, loadOlder };
+}
+
+function fakeClient(reload?: ReloadCache) {
   const sessionUpdateHandlers = new Set<(chatId: string, scope?: string) => void>();
   const archiveHandlers = new Set<() => void>();
-  return {
+  const client = {
     status: "open" as const,
+    threadCache: new WebuiThreadCache(reload),
     defaultChatId: null as string | null,
+    requestMutation: vi.fn(),
     onStatus: () => () => {},
+    runStore: new ClientRunLedger(),
+    stops: { getSnapshot: () => false, subscribe: () => () => {} },
     onRunCompletion: () => () => {},
     onError: () => () => {},
     onChat: () => () => {},
@@ -52,6 +65,7 @@ function fakeClient() {
     close: vi.fn(),
     updateUrl: vi.fn(),
   };
+  return Object.assign(client, { sessionCatalog: createSessionCatalog(client, reload) });
 }
 
 function wrap(
@@ -77,13 +91,85 @@ describe("useSessions", () => {
     vi.mocked(api.listSessions).mockReset();
     vi.mocked(api.deleteSession).mockReset();
     vi.mocked(api.fetchWebuiThread).mockReset();
-    webuiThreadCache.clear();
+    sessionStorage.clear();
   }
 
   beforeEach(resetMocks);
 
+  it("shares reads and optimistic chats between observers of the same client", async () => {
+    const client = fakeClient();
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    client.newChat.mockResolvedValue("new");
+    const first = renderHook(() => useSessions(), { wrapper: wrap(client) });
+    const second = renderHook(() => useSessions(), { wrapper: wrap(client) });
+    await waitFor(() => expect(second.result.current.loading).toBe(false));
+    expect(api.listSessions).toHaveBeenCalledTimes(1);
+    await act(async () => { await first.result.current.createChat(null, null, "Shared draft"); });
+    expect(second.result.current.sessions[0]?.preview).toBe("Shared draft");
+    first.unmount();
+    await act(async () => { await second.result.current.refresh(); });
+    expect(second.result.current.sessions[0]?.key).toBe("websocket:new");
+    second.unmount();
+  });
+
+  it("switches clients without waiting for an outstanding read from the old host", async () => {
+    let finish!: (rows: []) => void;
+    const row = { key: "websocket:b", channel: "websocket", chatId: "b", preview: "Remote", createdAt: null, updatedAt: null };
+    vi.mocked(api.listSessions).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce([row]);
+    const local = new ReloadCache("ws://localhost:8765/");
+    const remote = new ReloadCache("ws://remote/");
+    try {
+      let owner = fakeClient(local);
+      const { result, rerender } = renderHook(() => useSessions(), { wrapper: props => wrap(owner)(props) });
+      local.retire();
+      owner = fakeClient(remote);
+      rerender();
+      expect(api.listSessions).toHaveBeenCalledTimes(2);
+      await act(async () => finish([]));
+      expect(result.current.sessions).toEqual([row]);
+      expect(readReloadSessions(remote).map(session => session.key)).toEqual([row.key]);
+      expect(fakeClient(new ReloadCache(local.scope)).sessionCatalog.getSnapshot().sessions).toEqual([]);
+    } finally {
+      remote.retire(true);
+    }
+  });
+
+  it("keeps same-key history and conditional requests separate across two live hosts", async () => {
+    const a = fakeClient(new ReloadCache("ws://one/")), b = fakeClient(new ReloadCache("ws://two/"));
+    const body = (text: string) => canonicalThreadPayload({
+      schemaVersion: 3, revision: text,
+      messages: [{ id: text, role: "assistant", content: text, createdAt: 1 }],
+    });
+    let finish!: (value: ReturnType<typeof body>) => void;
+    vi.mocked(api.fetchWebuiThread).mockResolvedValueOnce(body("alpha"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const useHistory = () => useHistoryOnly("websocket:same");
+    const first = renderHook(useHistory, { wrapper: wrap(a) });
+    await waitFor(() => expect(first.result.current.messages[0]?.content).toBe("alpha"));
+    const second = renderHook(useHistory, { wrapper: wrap(b) });
+    expect(second.result.current.messages).toHaveLength(0);
+    expect(vi.mocked(api.fetchWebuiThread).mock.calls[1][2]).not.toMatchObject({ revision: "alpha" });
+    await act(async () => finish(body("beta")));
+    expect(second.result.current.messages[0]?.content).toBe("beta");
+    expect(first.result.current.messages[0]?.content).toBe("alpha");
+  });
+
+  it("does not restore a deleted chat from a list already in flight", async () => {
+    const row = { key: "websocket:a", channel: "websocket", chatId: "a", preview: "Alpha", createdAt: null, updatedAt: null };
+    let finish!: (rows: typeof row[]) => void;
+    vi.mocked(api.listSessions).mockResolvedValueOnce([row])
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    vi.mocked(api.deleteSession).mockResolvedValue({ deleted: true });
+    const { result } = renderHook(() => useSessions(), { wrapper: wrap(fakeClient()) });
+    await waitFor(() => expect(result.current.sessions).toEqual([row]));
+    act(() => { void result.current.refresh(); });
+    await act(async () => { await result.current.deleteChat(row.key); });
+    await act(async () => finish([row]));
+    expect(result.current.sessions).toEqual([]);
+  });
+
   it("loads, revalidates cached lists, locks persisted drafts, and coalesces update bursts", async () => {
-    // 1. Distinguishes initial loading from revalidating a successfully loaded empty list
     {
       let finish!: (rows: Awaited<ReturnType<typeof api.listSessions>>) => void;
       vi.mocked(api.listSessions).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
@@ -101,16 +187,15 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Shows tab-cached sessions while revalidating and removes server-deleted rows
     {
-      activateReloadCache("ws://localhost:8765/");
-      writeReloadCache("activeSessions", [{
+      const cache = new ReloadCache("ws://localhost:8765/");
+      cache.write("activeSessions", [{
         key: "websocket:cached", channel: "websocket", chatId: "cached", preview: "Saved answer",
         createdAt: null, updatedAt: null,
       }]);
       let finish!: (rows: Awaited<ReturnType<typeof api.listSessions>>) => void;
       vi.mocked(api.listSessions).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-      const { result, unmount } = renderHook(() => useSessions(), { wrapper: wrap(fakeClient()) });
+      const { result, unmount } = renderHook(() => useSessions(), { wrapper: wrap(fakeClient(cache)) });
       try {
         expect(result.current.sessions[0]?.key).toBe("websocket:cached");
         expect(result.current.loading).toBe(true);
@@ -120,12 +205,11 @@ describe("useSessions", () => {
         expect(result.current.loading).toBe(false);
       } finally {
         unmount();
-        clearReloadCache();
+        cache.retire(true);
       }
       resetMocks();
     }
 
-    // 3. Coalesces a burst across tasks and preserves unchanged session identities
     {
       const row = { key: "websocket:burst", channel: "websocket", chatId: "burst",
         createdAt: "2026-09-08", updatedAt: "2026-09-08", preview: "Stable" };
@@ -157,7 +241,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Locks a draft project when a session update reports it persisted
     {
       vi.mocked(api.listSessions)
         .mockResolvedValueOnce([])
@@ -190,7 +273,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 5. Coalesces a same-task burst of session updates into one refresh
     {
       vi.mocked(api.listSessions).mockResolvedValue([]);
       const client = fakeClient();
@@ -211,7 +293,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 6. Runs one trailing refresh when an update arrives during a session request
     {
       let resolveInFlight!: (rows: []) => void;
       vi.mocked(api.listSessions)
@@ -257,7 +338,6 @@ describe("useSessions", () => {
   });
 
   it("creates chats with optimistic preview, workspace scope, model preset, and isolates failed drafts", async () => {
-    // 1. Keeps a newly created chat visible until the server session list catches up
     {
       vi.mocked(api.listSessions)
         .mockResolvedValueOnce([])
@@ -299,7 +379,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Stores optimistic workspace scope when creating a chat
     {
       vi.mocked(api.listSessions).mockResolvedValue([]);
       const client = fakeClient();
@@ -321,7 +400,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Does not reuse a failed draft after a host, project, or access change
     for (const change of ["host", "project", "access"] as const) {
       vi.mocked(api.listSessions).mockResolvedValue([]);
       const local = fakeClient();
@@ -343,7 +421,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Stores the confirmed model preset when creating a chat
     {
       vi.mocked(api.listSessions).mockResolvedValue([]);
       const client = fakeClient();
@@ -360,7 +437,6 @@ describe("useSessions", () => {
   });
 
   it("handles session deletion across success, missing drafts, automation blocks, and failures", async () => {
-    // 1. Removes a session from the local list after delete succeeds
     {
       vi.mocked(api.listSessions).mockResolvedValue([
         {
@@ -392,7 +468,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Removes an optimistic chat when the gateway no longer has its draft
     {
       vi.mocked(api.listSessions).mockResolvedValue([]);
       vi.mocked(api.deleteSession).mockResolvedValue({ deleted: false });
@@ -411,7 +486,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Keeps an optimistic chat when delete is blocked by bound automations
     {
       vi.mocked(api.listSessions).mockResolvedValue([]);
       vi.mocked(api.deleteSession).mockResolvedValue({
@@ -433,7 +507,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Keeps a persisted session when delete is blocked by bound automations
     {
       vi.mocked(api.listSessions).mockResolvedValue([
         {
@@ -461,7 +534,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 5. Keeps the session in the list when delete fails
     {
       vi.mocked(api.listSessions).mockResolvedValue([
         {
@@ -486,7 +558,6 @@ describe("useSessions", () => {
   });
 
   it("projects transcript media, video, reasoning, traces, and canonical event streams", async () => {
-    // 1. User media as images and media
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
@@ -510,7 +581,7 @@ describe("useSessions", () => {
         ],
       }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-media"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-media"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       const [first, second, third] = result.current.messages;
       expect(first.role).toBe("user");
@@ -529,7 +600,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Assistant video media
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
@@ -544,7 +614,7 @@ describe("useSessions", () => {
         ],
       }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-video"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-video"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages[0]!.role).toBe("assistant");
       expect(result.current.messages[0]!.images).toBeUndefined();
@@ -554,7 +624,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Assistant reasoning
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
@@ -569,7 +638,7 @@ describe("useSessions", () => {
         ],
       }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-reasoning"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-reasoning"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages).toHaveLength(1);
       expect(result.current.messages[0]!.role).toBe("assistant");
@@ -578,7 +647,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Transcript rows produced by the server replay reducer
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
@@ -596,7 +664,7 @@ describe("useSessions", () => {
         ],
       }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-tools"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-tools"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages.map((m) => m.role)).toEqual(["user", "tool", "assistant"]);
       const trace = result.current.messages[1]!;
@@ -609,7 +677,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 5. Projects canonical transcript events with the live event reducer
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(api.parseWebuiThreadPayload({
         schemaVersion: 3,
@@ -663,7 +730,7 @@ describe("useSessions", () => {
         ],
       }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-event-history"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-event-history"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages).toHaveLength(2);
       expect(result.current.messages[1]).toMatchObject({
@@ -677,7 +744,6 @@ describe("useSessions", () => {
   });
 
   it("handles cached transcripts, 304 observations, shared reconnect fan-out, and LRU eviction", async () => {
-    // 1. Shows a cached transcript immediately while revalidating it
     {
       const cached = canonicalThreadPayload({
         schemaVersion: 3,
@@ -686,12 +752,13 @@ describe("useSessions", () => {
       });
       vi.mocked(api.fetchWebuiThread).mockResolvedValueOnce(cached);
 
-      const first = renderHook(() => useSessionHistory("websocket:cached"), { wrapper: wrap(fakeClient()) });
+      const wrapper = wrap(fakeClient());
+      const first = renderHook(() => useHistoryOnly("websocket:cached"), { wrapper });
       await waitFor(() => expect(first.result.current.loading).toBe(false));
       first.unmount();
 
       vi.mocked(api.fetchWebuiThread).mockImplementationOnce(() => new Promise(() => {}));
-      const second = renderHook(() => useSessionHistory("websocket:cached"), { wrapper: wrap(fakeClient()) });
+      const second = renderHook(() => useHistoryOnly("websocket:cached"), { wrapper });
 
       expect(second.result.current.loading).toBe(false);
       expect(second.result.current.messages[0]?.content).toBe("cached answer");
@@ -704,7 +771,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Reconciles a cached 304 response as a new successful latest-page observation
     {
       const cached = canonicalThreadPayload({
         schemaVersion: 3,
@@ -717,7 +783,7 @@ describe("useSessions", () => {
         }],
       })!;
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(cached);
-      const { result, unmount } = renderHook(() => useSessionHistory("websocket:unchanged"), { wrapper: wrap(fakeClient()) });
+      const { result, unmount } = renderHook(() => useHistoryOnly("websocket:unchanged"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       const previousVersion = result.current.version;
       const lineage = result.current.lineage;
@@ -730,7 +796,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Publishes canonical reconnect history to both mounted readers and ignores their older responses
     {
       const requests: Array<{
         resolve: (body: Awaited<ReturnType<typeof api.fetchWebuiThread>>) => void;
@@ -740,8 +805,9 @@ describe("useSessions", () => {
         const options = typeof optionsOrBase === "string" ? undefined : optionsOrBase;
         requests.push({ resolve, signal: options?.signal });
       }));
-      const first = renderHook(() => useSessionHistory("websocket:shared-reconnect"), { wrapper: wrap(fakeClient()) });
-      const second = renderHook(() => useSessionHistory("websocket:shared-reconnect"), { wrapper: wrap(fakeClient()) });
+      const client = fakeClient();
+      const first = renderHook(() => useHistoryOnly("websocket:shared-reconnect"), { wrapper: wrap(client) });
+      const second = renderHook(() => useHistoryOnly("websocket:shared-reconnect"), { wrapper: wrap(client) });
       const completed = canonicalThreadPayload({
         schemaVersion: 3, revision: "completed-response", has_pending_tool_calls: false,
         completed_turn_ids: ["completed-turn"],
@@ -750,7 +816,7 @@ describe("useSessions", () => {
           turnId: "completed-turn", createdAt: 1,
         }],
       })!;
-      act(() => webuiThreadCache.set("websocket:shared-reconnect", completed));
+      act(() => client.threadCache.set("websocket:shared-reconnect", completed));
       expect(first.result.current.messages[0]?.content).toBe("published complete answer");
       expect(second.result.current.messages[0]?.content).toBe("published complete answer");
       expect(requests.every((request) => request.signal?.aborted)).toBe(true);
@@ -769,13 +835,12 @@ describe("useSessions", () => {
       expect(second.result.current.messages[0]?.content).toBe("published complete answer");
       expect(first.result.current.hasPendingToolCalls).toBe(false);
       expect(second.result.current.hasPendingToolCalls).toBe(false);
-      expect(webuiThreadCache.get("websocket:shared-reconnect")).toBe(completed);
+      expect(client.threadCache.get("websocket:shared-reconnect")).toBe(completed);
       first.unmount();
       second.unmount();
       resetMocks();
     }
 
-    // 4. Keeps rendered history visible when its LRU entry was evicted before refresh
     {
       const loaded = canonicalThreadPayload({
         schemaVersion: 3,
@@ -786,11 +851,12 @@ describe("useSessions", () => {
         .mockResolvedValueOnce(loaded)
         .mockImplementationOnce(() => new Promise(() => {}));
 
-      const { result, unmount } = renderHook(() => useSessionHistory("websocket:evicted"), { wrapper: wrap(fakeClient()) });
+      const client = fakeClient();
+      const { result, unmount } = renderHook(() => useHistoryOnly("websocket:evicted"), { wrapper: wrap(client) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages[0]?.content).toBe("still visible");
 
-      webuiThreadCache.delete("websocket:evicted");
+      client.threadCache.delete("websocket:evicted");
       act(() => result.current.refresh());
       await waitFor(() => expect(api.fetchWebuiThread).toHaveBeenCalledTimes(2));
 
@@ -801,19 +867,17 @@ describe("useSessions", () => {
   });
 
   it("derives pending tool-call flags, completion IDs, and missing-transcript defaults accurately", async () => {
-    // 1. Flags transcript ending with a trace row as pending
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
         messages: [{ id: "t1", role: "tool", kind: "trace", content: "Using 2 tools", traces: ["Using 2 tools"], createdAt: 1 }],
       }));
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-pending"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-pending"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.hasPendingToolCalls).toBe(true);
       resetMocks();
     }
 
-    // 2. Uses the server pending flag for completed tails that still end with trace rows
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
@@ -823,14 +887,13 @@ describe("useSessions", () => {
           { id: "t1", role: "tool", kind: "trace", content: "message({})", traces: ["message({})"], turnId: "cron:run", createdAt: 2 },
         ],
       }));
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-cron-done"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-cron-done"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages.at(-1)?.kind).toBe("trace");
       expect(result.current.hasPendingToolCalls).toBe(false);
       resetMocks();
     }
 
-    // 3. Exposes valid completion ids from parsed persisted history
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(api.parseWebuiThreadPayload({
         schemaVersion: 3,
@@ -839,7 +902,7 @@ describe("useSessions", () => {
         completed_turn_ids: ["turn-empty", "", null, "turn-empty"],
         events: [{ event: "user_message", chat_id: "chat-empty", text: "stop", turn_id: "turn-empty", starts_turn: true }],
       }));
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-empty"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-empty"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.error).toBeNull();
       expect(result.current.messages[0]?.content).toBe("stop");
@@ -848,7 +911,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Respects an explicit empty completion list for an incomplete persisted transcript
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue({
         schemaVersion: 3,
@@ -861,30 +923,27 @@ describe("useSessions", () => {
           { event: "turn_end", chat_id: "incomplete", turn_id: "incomplete-turn" },
         ],
       });
-      const { result } = renderHook(() => useSessionHistory("websocket:incomplete"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:incomplete"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.completedTurnIds).toEqual([]);
-      expect(result.current.completionIdsProvided).toBe(true);
       expect(result.current.hasPendingToolCalls).toBe(true);
       resetMocks();
     }
 
-    // 5. Does not flag transcript as pending when last row is not a trace
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
         messages: [{ id: "a1", role: "assistant", content: "All done", createdAt: 1 }],
       }));
-      const { result } = renderHook(() => useSessionHistory("websocket:chat-done"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:chat-done"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.hasPendingToolCalls).toBe(false);
       resetMocks();
     }
 
-    // 6. Treats missing transcript (404) as empty history
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(null);
-      const { result } = renderHook(() => useSessionHistory("websocket:new-chat"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:new-chat"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages).toEqual([]);
       expect(result.current.hasPendingToolCalls).toBe(false);
@@ -892,7 +951,6 @@ describe("useSessions", () => {
   });
 
   it("handles null session resets, token rotation, client switches, and superseded latest aborts", async () => {
-    // 1. Clears the body and paging metadata when no session is selected
     {
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
         schemaVersion: 3,
@@ -902,10 +960,10 @@ describe("useSessions", () => {
         fork_boundary_message_count: 1,
         page: {
           before_cursor: "selected-cursor", has_more_before: true,
-          loaded_event_count: 1, user_message_offset: 4,
+          user_message_offset: 4,
         },
       }));
-      const { result, rerender } = renderHook(({ sessionKey }) => useSessionHistory(sessionKey), {
+      const { result, rerender } = renderHook(({ sessionKey }) => useHistoryOnly(sessionKey), {
         initialProps: { sessionKey: "websocket:selected" as string | null },
         wrapper: wrap(fakeClient()),
       });
@@ -934,7 +992,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Does not reload history when only the auth token rotates
     {
       const tokenSource = { current: "tok-old" };
       vi.mocked(api.fetchWebuiThread).mockResolvedValue(canonicalThreadPayload({
@@ -943,7 +1000,7 @@ describe("useSessions", () => {
       }));
 
       const { result, rerender } = renderHook(
-        () => useSessionHistory("websocket:token-rotation"),
+        () => useHistoryOnly("websocket:token-rotation"),
         { wrapper: wrap(fakeClient(), tokenSource) },
       );
 
@@ -962,7 +1019,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Ignores an old client's pending response after the provider switches clients
     {
       let oldSignal: AbortSignal | undefined;
       let finishOld!: (body: Awaited<ReturnType<typeof api.fetchWebuiThread>>) => void;
@@ -982,7 +1038,7 @@ describe("useSessions", () => {
           {children}
         </ClientProvider>
       );
-      const { result, rerender } = renderHook(() => useSessionHistory("websocket:host-switch"), { wrapper });
+      const { result, rerender } = renderHook(() => useHistoryOnly("websocket:host-switch"), { wrapper });
       await waitFor(() => expect(oldSignal).toBeDefined());
 
       client = fakeClient();
@@ -999,11 +1055,10 @@ describe("useSessions", () => {
       expect(api.fetchWebuiThread).toHaveBeenCalledTimes(2);
       expect(result.current.messages.map((message) => message.id)).toEqual(["current-host-answer"]);
       expect(result.current.error).toBeNull();
-      expect(webuiThreadCache.get("websocket:host-switch")).toBe(currentBody);
+      expect(client.threadCache.get("websocket:host-switch")).toBe(currentBody);
       resetMocks();
     }
 
-    // 4. Aborts a superseded latest-history request without surfacing an error
     {
       let firstSignal: AbortSignal | undefined;
       vi.mocked(api.fetchWebuiThread)
@@ -1016,7 +1071,7 @@ describe("useSessions", () => {
           messages: [{ id: "a2", role: "assistant", content: "latest", createdAt: 2 }],
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:superseded"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:superseded"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(firstSignal).toBeDefined());
       act(() => result.current.refresh());
 
@@ -1029,7 +1084,6 @@ describe("useSessions", () => {
   });
 
   it("pages older history, skips empty latest fragments, and continues cleanly across telemetry pages", async () => {
-    // 1. Loads older transcript pages before the current history
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
@@ -1038,7 +1092,7 @@ describe("useSessions", () => {
             { id: "u2", role: "user", content: "new question", createdAt: 2 },
             { id: "a2", role: "assistant", content: "new answer", createdAt: 3 },
           ],
-          page: { before_cursor: "cursor-2", has_more_before: true, loaded_event_count: 2, user_message_offset: 1 },
+          page: { before_cursor: "cursor-2", has_more_before: true, user_message_offset: 1 },
         }))
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
@@ -1046,10 +1100,10 @@ describe("useSessions", () => {
             { id: "u1", role: "user", content: "old question", createdAt: 0 },
             { id: "a1", role: "assistant", content: "old answer", createdAt: 1 },
           ],
-          page: { before_cursor: null, has_more_before: false, loaded_event_count: 2, user_message_offset: 0 },
+          page: { before_cursor: null, has_more_before: false, user_message_offset: 0 },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:paged"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:paged"), { wrapper: wrap(fakeClient()) });
 
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(api.fetchWebuiThread).toHaveBeenCalledWith(
@@ -1075,7 +1129,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Continues past an empty latest fragment to the visible history
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce({
@@ -1095,7 +1148,7 @@ describe("useSessions", () => {
           page: { before_cursor: null, has_more_before: false, truncated_oversized_turn: true,
             record_range: { turn: 0, start: 0, end: 3 } },
         });
-      const { result } = renderHook(() => useSessionHistory("websocket:empty-tail"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:empty-tail"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.messages.map((row) => row.content)).toEqual(["Question"]));
       expect(api.fetchWebuiThread).toHaveBeenCalledTimes(2);
       expect(api.fetchWebuiThread).toHaveBeenLastCalledWith("tok", "websocket:empty-tail",
@@ -1104,7 +1157,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Keeps one pull pending through telemetry pages and retries from its failed continuation
     {
       const initial: WebuiThreadPersistedPayload = {
         schemaVersion: 3, projection: "events",
@@ -1121,7 +1173,7 @@ describe("useSessions", () => {
       }).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
       const loading: boolean[] = [];
       const { result } = renderHook(() => {
-        const history = useSessionHistory("websocket:ready");
+        const history = useHistoryOnly("websocket:ready");
         loading.push(history.loadingOlder);
         return history;
       }, { wrapper: wrap(fakeClient()) });
@@ -1150,22 +1202,21 @@ describe("useSessions", () => {
   });
 
   it("isolates older-history errors, releases superseded older reads, and aborts on unmount", async () => {
-    // 1. Keeps older-history failures separate and retries them explicitly
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
           messages: [{ id: "u2", role: "user", content: "latest question", createdAt: 2 }],
-          page: { before_cursor: "cursor-2", has_more_before: true, loaded_event_count: 1, user_message_offset: 1 },
+          page: { before_cursor: "cursor-2", has_more_before: true, user_message_offset: 1 },
         }))
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
           messages: [{ id: "u1", role: "user", content: "earliest question", createdAt: 1 }],
-          page: { before_cursor: null, has_more_before: false, loaded_event_count: 1, user_message_offset: 0 },
+          page: { before_cursor: null, has_more_before: false, user_message_offset: 0 },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:retry-older"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:retry-older"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
 
       await act(async () => { await result.current.loadOlder(); });
@@ -1180,19 +1231,18 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Preserves a failed history cursor on refresh but clears it for another session
     {
       const latest = canonicalThreadPayload({
         schemaVersion: 3,
         messages: [{ id: "u2", role: "user", content: "question", createdAt: 2 }],
-        page: { before_cursor: "cursor-2", has_more_before: true, loaded_event_count: 1, user_message_offset: 1 },
+        page: { before_cursor: "cursor-2", has_more_before: true, user_message_offset: 1 },
       });
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(latest)
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValueOnce({ ...latest })
         .mockResolvedValueOnce(canonicalThreadPayload({ schemaVersion: 3, messages: [] }));
-      const { result, rerender } = renderHook(({ sessionKey }) => useSessionHistory(sessionKey), {
+      const { result, rerender } = renderHook(({ sessionKey }) => useHistoryOnly(sessionKey), {
         initialProps: { sessionKey: "websocket:failed-prefix" },
         wrapper: wrap(fakeClient()),
       });
@@ -1214,7 +1264,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Releases a superseded older read when the replacement latest read fails
     {
       const latest = canonicalThreadPayload({
         schemaVersion: 3,
@@ -1235,7 +1284,7 @@ describe("useSessions", () => {
         }))
         .mockRejectedValueOnce(new Error("latest unavailable"))
         .mockResolvedValueOnce(older);
-      const { result } = renderHook(() => useSessionHistory("websocket:superseded-older"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:superseded-older"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.messages[0]?.content).toBe("current answer"));
       let pending!: Promise<void>;
       act(() => { pending = result.current.loadOlder(); });
@@ -1254,21 +1303,20 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Aborts an older-history request when the consumer unmounts
     {
       let olderSignal: AbortSignal | undefined;
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
           messages: [{ id: "u2", role: "user", content: "latest question", createdAt: 2 }],
-          page: { before_cursor: "cursor-2", has_more_before: true, loaded_event_count: 1, user_message_offset: 1 },
+          page: { before_cursor: "cursor-2", has_more_before: true, user_message_offset: 1 },
         }))
         .mockImplementationOnce((_token, _key, optionsOrBase) => new Promise((_resolve, reject) => {
           if (typeof optionsOrBase !== "string") olderSignal = optionsOrBase?.signal;
           olderSignal?.addEventListener("abort", () => { reject(new DOMException("Aborted", "AbortError")); });
         }));
 
-      const { result, unmount } = renderHook(() => useSessionHistory("websocket:unmount-older"), { wrapper: wrap(fakeClient()) });
+      const { result, unmount } = renderHook(() => useHistoryOnly("websocket:unmount-older"), { wrapper: wrap(fakeClient()) });
 
       await waitFor(() => expect(result.current.loading).toBe(false));
       let olderRequest!: Promise<void>;
@@ -1283,7 +1331,6 @@ describe("useSessions", () => {
   });
 
   it("reconciles overlapping prefixes, disjoint lineages, repeated prompts, races, and authoritative states", async () => {
-    // 1. Preserves a loaded prefix when a canonical latest window overlaps its tail
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
@@ -1293,7 +1340,7 @@ describe("useSessions", () => {
             { id: "u2", role: "user", content: "middle question", turnId: "turn-2", turnSeq: 1, createdAt: 2 },
             { id: "a2", role: "assistant", content: "middle answer", turnId: "turn-2", turnSeq: 2, createdAt: 3 },
           ],
-          page: { before_cursor: "cursor-middle", has_more_before: true, loaded_event_count: 2, user_message_offset: 1 },
+          page: { before_cursor: "cursor-middle", has_more_before: true, user_message_offset: 1 },
         }))
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
@@ -1301,7 +1348,7 @@ describe("useSessions", () => {
             { id: "u1", role: "user", content: "old question", createdAt: 0 },
             { id: "a1", role: "assistant", content: "old answer", createdAt: 1 },
           ],
-          page: { before_cursor: null, has_more_before: false, loaded_event_count: 2, user_message_offset: 0 },
+          page: { before_cursor: null, has_more_before: false, user_message_offset: 0 },
         }))
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
@@ -1312,10 +1359,10 @@ describe("useSessions", () => {
             { id: "u3", role: "user", content: "latest question", turnId: "turn-3", createdAt: 4 },
             { id: "a3", role: "assistant", content: "latest answer", turnId: "turn-3", createdAt: 5 },
           ],
-          page: { before_cursor: "cursor-shifted", has_more_before: true, loaded_event_count: 3, user_message_offset: 1 },
+          page: { before_cursor: "cursor-shifted", has_more_before: true, user_message_offset: 1 },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:paged-refresh"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:paged-refresh"), { wrapper: wrap(fakeClient()) });
 
       await waitFor(() => expect(result.current.loading).toBe(false));
       await act(async () => { await result.current.loadOlder(); });
@@ -1336,7 +1383,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 2. Starts a new lineage for a disjoint latest window even when row text repeats
     {
       const oldWindow = Array.from({ length: 160 }, (_, index) => ({
         id: `old-${index}`,
@@ -1362,7 +1408,7 @@ describe("useSessions", () => {
           schemaVersion: 3, messages: newWindow, page: { before_cursor: "new-window-cursor", has_more_before: true },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:window-reset"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:window-reset"), { wrapper: wrap(fakeClient()) });
 
       await waitFor(() => expect(result.current.loading).toBe(false));
       const initialLineage = result.current.lineage;
@@ -1378,7 +1424,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 3. Preserves repeated prompts by stable turn sources when replay IDs change
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
@@ -1406,7 +1451,7 @@ describe("useSessions", () => {
           page: { before_cursor: "shifted-source-cursor", has_more_before: true },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:source-overlap"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:source-overlap"), { wrapper: wrap(fakeClient()) });
 
       await waitFor(() => expect(result.current.loading).toBe(false));
       await act(async () => { await result.current.loadOlder(); });
@@ -1422,7 +1467,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 4. Ignores an older-page response after a latest refresh resets its lineage
     {
       let resolveOlder: ((value: Awaited<ReturnType<typeof api.fetchWebuiThread>>) => void) | null = null;
       vi.mocked(api.fetchWebuiThread)
@@ -1438,7 +1482,7 @@ describe("useSessions", () => {
           page: { before_cursor: "cursor-new-lineage", has_more_before: true },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:paged-race"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:paged-race"), { wrapper: wrap(fakeClient()) });
 
       await waitFor(() => expect(result.current.loading).toBe(false));
       const oldLineage = result.current.lineage;
@@ -1464,7 +1508,6 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 5. Preserves authoritative active state while prepending older history
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
@@ -1474,7 +1517,7 @@ describe("useSessions", () => {
             { id: "u2", role: "user", content: "current question", createdAt: 2 },
             { id: "a2", role: "assistant", content: "partial answer", createdAt: 3 },
           ],
-          page: { before_cursor: "cursor-active", has_more_before: true, loaded_event_count: 2, user_message_offset: 1 },
+          page: { before_cursor: "cursor-active", has_more_before: true, user_message_offset: 1 },
         }))
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
@@ -1483,10 +1526,10 @@ describe("useSessions", () => {
             { id: "u1", role: "user", content: "old question", createdAt: 0 },
             { id: "a1", role: "assistant", content: "old answer", createdAt: 1 },
           ],
-          page: { before_cursor: null, has_more_before: false, loaded_event_count: 2, user_message_offset: 0 },
+          page: { before_cursor: null, has_more_before: false, user_message_offset: 0 },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:paged-active"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:paged-active"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.hasPendingToolCalls).toBe(true);
       const latestVersion = result.current.version;
@@ -1497,14 +1540,13 @@ describe("useSessions", () => {
       resetMocks();
     }
 
-    // 6. Preserves authoritative completed state while prepending trace history
     {
       vi.mocked(api.fetchWebuiThread)
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
           has_pending_tool_calls: false,
           messages: [{ id: "t2", role: "tool", kind: "trace", content: "completed trace", traces: ["completed trace"], createdAt: 2 }],
-          page: { before_cursor: "cursor-complete", has_more_before: true, loaded_event_count: 1, user_message_offset: 1 },
+          page: { before_cursor: "cursor-complete", has_more_before: true, user_message_offset: 1 },
         }))
         .mockResolvedValueOnce(canonicalThreadPayload({
           schemaVersion: 3,
@@ -1512,10 +1554,10 @@ describe("useSessions", () => {
             { id: "u1", role: "user", content: "old question", createdAt: 0 },
             { id: "a1", role: "assistant", content: "old answer", createdAt: 1 },
           ],
-          page: { before_cursor: null, has_more_before: false, loaded_event_count: 2, user_message_offset: 0 },
+          page: { before_cursor: null, has_more_before: false, user_message_offset: 0 },
         }));
 
-      const { result } = renderHook(() => useSessionHistory("websocket:paged-complete"), { wrapper: wrap(fakeClient()) });
+      const { result } = renderHook(() => useHistoryOnly("websocket:paged-complete"), { wrapper: wrap(fakeClient()) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.hasPendingToolCalls).toBe(false);
 

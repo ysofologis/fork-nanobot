@@ -14,7 +14,7 @@ from nanobot.agent.plugins import (
     agent_plugin_mcp_servers,
     discover_agent_plugins,
     enabled_agent_plugin_skill_dirs,
-    enabled_agent_plugin_skills,
+    enabled_agent_plugin_skill_documents,
     set_agent_plugin_enabled,
 )
 from nanobot.agent.skills import SkillsLoader
@@ -62,13 +62,12 @@ def _skill(root: Path, name: str, frontmatter: str | None = None, body: str = ""
 
 
 def _loaded_skills(workspace: Path) -> list[str]:
-    return [name for name, _ in enabled_agent_plugin_skills(workspace)]
+    return [skill.name for skill in enabled_agent_plugin_skill_documents(workspace)]
 
 
 def test_plugin_skills_discovery_manifests_and_logos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Skill lifecycle, CRLF normalization, precedence, summary, disabled snapshot
     ws = tmp_path / "lifecycle"
     ws.mkdir()
     with monkeypatch.context() as mp:
@@ -115,7 +114,6 @@ def test_plugin_skills_discovery_manifests_and_logos(
         assert [entry["source"] for entry in loader.list_skills()] == ["builtin"]
         assert "Built-in body" in (loader.load_skill("shared") or "")
 
-    # 2. Plugin skills must be direct, valid, and contained
     contained_ws = tmp_path / "contained"
     contained_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -138,10 +136,12 @@ def test_plugin_skills_discovery_manifests_and_logos(
         except OSError:
             pass
 
+        discovered = discover_agent_plugins(contained_ws)
+        assert [(s.name, s.description) for s in discovered[0].skills] == [("direct", "Plugin skill.")]
+
         set_agent_plugin_enabled(contained_ws, "demo", True)
         assert _loaded_skills(contained_ws) == ["direct"]
 
-    # 3. Plugin manifest boundary validation
     manifest_cases = [
         (
             {"$schema": "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json", "name": "demo"},
@@ -156,7 +156,6 @@ def test_plugin_skills_discovery_manifests_and_logos(
         _write_json(case_dir / "plugins" / "candidate" / "plugin.json", manifest)
         assert bool(discover_agent_plugins(case_dir)) is valid, f"manifest case {index}"
 
-    # 4. Plugin logo is validated and contained
     logo_ws = tmp_path / "logo"
     logo_ws.mkdir()
     extension = {"extensions": {"dev.nanobot": {"logo": "./assets/icon.png"}}}
@@ -296,13 +295,12 @@ async def test_prompt_snapshot_uses_approved_plugin_bytes_after_replacement(
                 replaced.set()
                 if writer is not None:
                     writer.join(timeout=10)
-                await loop.subagents.close()
+                await loop.aclose()
 
 
 def test_plugin_mcp_enable_containment_and_namespaces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. MCP requires explicit enable and enforces containment
     enable_ws = tmp_path / "enable"
     enable_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -340,7 +338,6 @@ def test_plugin_mcp_enable_containment_and_namespaces(
         set_agent_plugin_enabled(enable_ws, "desktop", False)
         assert agent_plugin_mcp_servers(enable_ws) == {}
 
-    # 2. MCP namespaces cannot shadow plugin identities
     ns_ws = tmp_path / "namespaces"
     ns_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -374,7 +371,6 @@ def test_plugin_mcp_enable_containment_and_namespaces(
 async def test_restricted_project_plugin_skill_reads_caching_and_revocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Restricted project reads enabled plugin skill once per activation check, blocks write & disabled read
     case1 = tmp_path / "read_cache"
     agent_workspace = case1 / "agent"
     project = case1 / "project"
@@ -425,7 +421,6 @@ async def test_restricted_project_plugin_skill_reads_caching_and_revocation(
         assert "outside allowed directory" in disabled_result
         assert resource.read_text(encoding="utf-8") == "plugin reference"
 
-    # 2. Cached plugin read is revoked after in-place replacement even with preserved mtime
     case2 = tmp_path / "revoke_replacement"
     agent_workspace = case2 / "agent"
     project = case2 / "project"
@@ -465,7 +460,6 @@ async def test_restricted_project_plugin_skill_reads_caching_and_revocation(
         assert "outside allowed directory" in replacement_result
         assert discover_agent_plugins(agent_workspace)[0].enabled is False
 
-    # 3. Project reads do not rescan cached plugin packages
     case3 = tmp_path / "no_rescan"
     agent_workspace = case3 / "agent"
     project = case3 / "project"
@@ -517,7 +511,6 @@ async def test_restricted_project_plugin_skill_reads_caching_and_revocation(
 def test_plugin_activation_identity_fingerprints_and_symlink_containment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Activation requires one stable package identity
     id_ws = tmp_path / "identity"
     id_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -548,7 +541,6 @@ def test_plugin_activation_identity_fingerprints_and_symlink_containment(
         assert discover_agent_plugins(id_ws)[0].enabled is False
         assert agent_plugin_mcp_servers(id_ws) == {}
 
-    # 2. Legacy plain-path activation is upgraded to package fingerprint
     legacy_ws = tmp_path / "legacy"
     legacy_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -561,7 +553,6 @@ def test_plugin_activation_identity_fingerprints_and_symlink_containment(
         assert discover_agent_plugins(legacy_ws)[0].enabled is True
         assert marker.read_text(encoding="utf-8").startswith('{"fingerprint":')
 
-    # 3. Activation does not survive in-place contract replacement
     contract_ws = tmp_path / "contract"
     contract_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -588,7 +579,6 @@ def test_plugin_activation_identity_fingerprints_and_symlink_containment(
         assert discover_agent_plugins(contract_ws)[0].enabled is False
         assert agent_plugin_mcp_servers(contract_ws) == {}
 
-    # 4. Activation does not survive in-place code replacement
     code_ws = tmp_path / "code"
     code_ws.mkdir()
     with monkeypatch.context() as mp:
@@ -619,7 +609,6 @@ def test_plugin_activation_identity_fingerprints_and_symlink_containment(
         assert enabled_agent_plugin_skill_dirs(code_ws) == ()
         assert agent_plugin_mcp_servers(code_ws) == {}
 
-    # 5. Plugin state symlink cannot escape config root (when directory symlinks are supported)
     symlink_case = tmp_path / "symlink_escape"
     config = symlink_case / "config"
     outside = symlink_case / "outside"

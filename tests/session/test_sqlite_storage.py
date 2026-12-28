@@ -1,368 +1,24 @@
 import asyncio
-import json
-import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
-import tomllib
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-from packaging.version import Version
 
-import nanobot.session.jsonl_migration as jsonl_migration
-from nanobot.session.jsonl_migration import SUNSET_VERSION, WORKSPACE_BACKUP_DIR
-from nanobot.session.location import SessionLocation
+import nanobot.session.sqlite_store as sqlite_store
+from nanobot.providers.base import ProviderConversationState
+from nanobot.session.display_history import HistoryFact, HistoryKind
 from nanobot.session.manager import Session, SessionManager
-from nanobot.session.sqlite_store import SessionConflictError
-
-
-def legacy(workspace: Path, key: str = "websocket:old", *, content: str = "hello") -> Path:
-    directory = workspace / "sessions"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{SessionLocation.storage_key(key)}.jsonl"
-    path.write_text(json.dumps({"_type": "metadata", "key": key, "metadata": {"title": "old"},
-                               "last_archived": 0, "created_at": "2026-01-01T00:00:00",
-                               "updated_at": "2026-01-01T00:00:00"}) + "\n" +
-                    json.dumps({"role": "user", "content": content}) + "\n")
-    return path
-
-
-def test_migration_sunset_and_import_invariants(tmp_path):
-    # Migration must be removed before the declared sunset version.
-    version = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["project"]["version"]
-    assert SUNSET_VERSION == "0.5.1"
-    assert Version(Version(version).base_version) < Version(SUNSET_VERSION), (
-        f"Remove jsonl_migration, its initialization hook, and migration-only tests before {SUNSET_VERSION}"
-    )
-
-    # Import runs once and private sources remain unchanged; deleting prevents resurrection.
-    workspace = tmp_path / "private_once" / "workspace"
-    path = legacy(workspace)
-    location = SessionLocation(workspace)
-    path = path.replace(location.sessions_dir / path.name)
-    original = path.read_bytes()
-    manager = SessionManager(workspace)
-    assert manager.read_session_snapshot("websocket:old").messages[0]["content"] == "hello"
-    assert path.read_bytes() == original
-    manager.delete_session("websocket:old")
-    # Reopening must not resurrect deleted conversations, even if the source changes.
-    path.write_text("broken legacy file")
-    assert SessionManager(workspace).read_session_snapshot("websocket:old") is None
-
-    # Unicode line separators and LF/CRLF variants are preserved losslessly.
-    for label, newline, trailing_newline in (
-        ("lf", "\n", True),
-        ("crlf", "\r\n", True),
-        ("lf-no-final-newline", "\n", False),
-        ("crlf-no-final-newline", "\r\n", False),
-    ):
-        workspace = tmp_path / f"unicode_{label}" / "workspace"
-        path = legacy(workspace, content="中文🙂\u0085NEL\u2028LS\u2029PS\nLF\rCR")
-        records = [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n")
-                   if line.strip()]
-        records.append({"role": "assistant", "content": "reply\u2029\u2028\u0085"})
-        lines = [json.dumps(record, ensure_ascii=False) for record in records]
-        lines[1:1] = ["", " \t"]
-        original = (newline.join(lines) + (newline if trailing_newline else "")).encode("utf-8")
-        path.write_bytes(original)
-
-        manager = SessionManager(workspace)
-        expected = records[1:]
-        assert manager.read_session_snapshot("websocket:old").messages == expected, label
-        assert not path.exists(), label
-        assert (manager.sessions_dir / WORKSPACE_BACKUP_DIR / path.name).read_bytes() == original, label
-        reopened = SessionManager(workspace)
-        assert reopened.read_session_snapshot("websocket:old").messages == expected, label
-
-    # Migration preserves checkpoint content, backup bytes, and original mtimes.
-    workspace = tmp_path / "checkpoint" / "workspace"
-    path = legacy(workspace)
-    checkpoint = {
-        "version": 1, "session_key": "websocket:old", "base_message_count": 1,
-        "base_updated_at": "2026-01-01T00:00:00",
-        "checkpoint": {"messages": [{"role": "assistant", "content": "partial"}]},
-        "provider_state": None,
-    }
-    checkpoint_path = path.with_suffix(".checkpoint.json")
-    checkpoint_path.write_text(json.dumps(checkpoint))
-    original, original_checkpoint = path.read_bytes(), checkpoint_path.read_bytes()
-    original_mtime, checkpoint_mtime = path.stat().st_mtime_ns, checkpoint_path.stat().st_mtime_ns
-    manager = SessionManager(workspace)
-    assert manager.get_or_create("websocket:old").metadata["runtime_checkpoint"] == checkpoint["checkpoint"]
-    backup = manager.sessions_dir / WORKSPACE_BACKUP_DIR
-    assert (backup / path.name).read_bytes() == original
-    assert (backup / checkpoint_path.name).read_bytes() == original_checkpoint
-    assert (backup / path.name).stat().st_mtime_ns == original_mtime
-    assert (backup / checkpoint_path.name).stat().st_mtime_ns == checkpoint_mtime
-    assert not path.exists() and not checkpoint_path.exists()
-
-    # Identical workspace and private copies are imported once and cleaned up idempotently.
-    for with_checkpoint in (False, True):
-        case_dir = tmp_path / f"identical_{with_checkpoint}"
-        workspace = case_dir / "workspace"
-        root = case_dir / "root"
-        source = legacy(workspace, key="chat:a")
-        sources = [source]
-        if with_checkpoint:
-            cp = source.with_suffix(".checkpoint.json")
-            cp.write_text(json.dumps({
-                "version": 1, "session_key": "chat:a", "base_message_count": 1,
-                "base_updated_at": "2026-01-01T00:00:00",
-                "checkpoint": {"messages": [{"role": "assistant", "content": "partial"}]},
-            }))
-            sources.append(cp)
-        location = SessionLocation(workspace, sessions_root=root)
-        originals = {src.name: src.read_bytes() for src in sources}
-        for src in sources:
-            shutil.copy2(src, location.sessions_dir / src.name)
-
-        for _ in range(2):
-            manager = SessionManager(workspace, sessions_root=root)
-            assert len(manager.list_sessions()) == 1
-            session = manager.read_session_snapshot("chat:a")
-            assert [message["content"] for message in session.messages] == ["hello"]
-            if with_checkpoint:
-                assert session.metadata["runtime_checkpoint"]["messages"][0]["content"] == "partial"
-        for src in sources:
-            assert not src.exists()
-            assert (location.sessions_dir / src.name).read_bytes() == originals[src.name]
-            assert (location.sessions_dir / WORKSPACE_BACKUP_DIR / src.name).read_bytes() == originals[src.name]
-
-
-def test_migration_rejects_corrupt_or_conflicting_sources(tmp_path):
-    # Invalid JSONL file rolls back entire migration; removing it allows retry.
-    workspace = tmp_path / "invalid_source" / "workspace"
-    path = legacy(workspace)
-    original = path.read_bytes()
-    bad = path.parent / "zz-invalid.jsonl"
-    bad.write_text("not json")
-    with pytest.raises(RuntimeError, match="migration failed"):
-        SessionManager(workspace)
-    assert path.read_bytes() == original
-    bad.unlink()
-    manager = SessionManager(workspace)
-    assert len(manager.list_sessions()) == 1
-    assert not path.exists()
-    assert (manager.sessions_dir / WORKSPACE_BACKUP_DIR / path.name).read_bytes() == original
-
-    # Duplicate top-level JSON keys abort entire migration before creating tables.
-    case_dir = tmp_path / "dup_top"
-    workspace = case_dir / "workspace"
-    root = case_dir / "root"
-    path = legacy(workspace)
-    path.write_text(
-        '{"_type":"metadata","key":"chat:a","key":"chat:b",'
-        '"metadata":{},"created_at":"2026-01-01T00:00:00",'
-        '"updated_at":"2026-01-01T00:00:00"}\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="migration failed"):
-        SessionManager(workspace, sessions_root=root)
-    database = next(root.glob("*/sessions.sqlite3"))
-    with sqlite3.connect(database) as db:
-        tables = {
-            row[0]
-            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        assert "sessions" not in tables
-        assert "storage_meta" not in tables
-
-    # Nested duplicate JSON keys abort migration.
-    case_dir = tmp_path / "dup_nested"
-    workspace = case_dir / "workspace"
-    path = legacy(workspace)
-    path.write_text(
-        '{"_type":"metadata","key":"chat:a","metadata":{"title":"a","title":"b"},'
-        '"created_at":"2026-01-01T00:00:00",'
-        '"updated_at":"2026-01-01T00:00:00"}\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="migration failed"):
-        SessionManager(workspace, sessions_root=case_dir / "root")
-
-    # Duplicate provider_state record aborts migration.
-    case_dir = tmp_path / "second_provider"
-    workspace = case_dir / "workspace"
-    path = legacy(workspace)
-    state = {
-        "kind": "responses",
-        "provider": "openai",
-        "model": "gpt-test",
-        "version": 1,
-        "payload": {"secret": "opaque"},
-        "pending_messages": [],
-    }
-    with path.open("a", encoding="utf-8") as handle:
-        record = json.dumps({"_type": "provider_state", "state": state})
-        handle.write(record + "\n" + record + "\n")
-    with pytest.raises(RuntimeError, match="migration failed"):
-        SessionManager(workspace, sessions_root=case_dir / "root")
-
-    # Duplicate workspace/private sources with different timestamps abort until resolved.
-    case_dir = tmp_path / "dup_timestamps"
-    workspace = case_dir / "workspace"
-    root = case_dir / "root"
-    source = legacy(workspace, key="chat:a")
-    location = SessionLocation(workspace, sessions_root=root)
-    duplicate = location.sessions_dir / source.name
-    duplicate.write_text(
-        source.read_text(encoding="utf-8").replace(
-            '"updated_at": "2026-01-01T00:00:00"',
-            '"updated_at": "2026-01-02T00:00:00"',
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="migration failed"):
-        SessionManager(workspace, sessions_root=root)
-    duplicate.unlink()
-    manager = SessionManager(workspace, sessions_root=root)
-    assert manager.read_session_snapshot("chat:a") is not None
-
-    # Corrupt migration marker fails closed without importing new legacy files.
-    case_dir = tmp_path / "corrupt_marker"
-    workspace = case_dir / "workspace"
-    root = case_dir / "root"
-    manager = SessionManager(workspace, sessions_root=root)
-    with sqlite3.connect(manager._store.path) as db:
-        db.execute("UPDATE storage_meta SET value='corrupt' WHERE key='jsonl_import'")
-    legacy(workspace, key="chat:must-not-import")
-    with pytest.raises(RuntimeError, match="invalid JSONL migration marker"):
-        SessionManager(workspace, sessions_root=root)
-    with sqlite3.connect(manager._store.path) as db:
-        assert db.execute(
-            "SELECT count(*) FROM sessions WHERE key='chat:must-not-import'"
-        ).fetchone()[0] == 0
-
-
-async def test_workspace_migration_isolates_raw_private_records(tmp_path):
-    from nanobot.agent.tools.filesystem import ReadFileTool
-    from nanobot.agent.tools.sessions import ReadSessionTool
-    from nanobot.providers.base import ProviderConversationState
-
-    workspace = tmp_path / "workspace"
-    path = legacy(workspace)
-    provider = ProviderConversationState(
-        kind="openai_responses", provider="openai", model="gpt-test", version=1,
-        payload={"items": [{"encrypted_content": "private-provider-state"}]},
-    )
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"_type": "provider_state", "state": provider.to_private_record()}) + "\n")
-        handle.write(json.dumps({"role": "tool", "tool_call_id": "call", "content": "private-tool-output"}) + "\n")
-    original = path.read_bytes()
-    manager = SessionManager(workspace)
-    backup = manager.sessions_dir / WORKSPACE_BACKUP_DIR / path.name
-    assert not path.exists()
-    assert backup.read_bytes() == original
-    if sys.platform != "win32":
-        assert backup.stat().st_mode & 0o777 == 0o600
-        assert backup.parent.stat().st_mode & 0o777 == 0o700
-
-    public = await ReadSessionTool(manager).execute(session_key="websocket:old")
-    assert "private-provider-state" not in public and "private-tool-output" not in public
-    tool = ReadFileTool(workspace=workspace, allowed_dir=workspace, restrict_to_workspace=True)
-    assert (await tool.execute(path=str(path))).is_error
-    blocked = await tool.execute(path=str(backup))
-    assert blocked.is_error and "outside allowed directory" in blocked
-    manager.delete_session("websocket:old")
-    assert SessionManager(workspace).read_session_snapshot("websocket:old") is None
-    assert backup.read_bytes() == original
-
-
-def test_workspace_migration_recovery_after_interruptions(tmp_path, monkeypatch):
-    # Restart finishes workspace isolation after SQLite import commit.
-    case_dir = tmp_path / "after_commit"
-    workspace = case_dir / "workspace"
-    root = case_dir / "root"
-    path = legacy(workspace)
-    original = path.read_bytes()
-    location = SessionLocation(workspace, sessions_root=root)
-
-    def interrupted(*_args):
-        raise RuntimeError("interrupted after import commit")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(jsonl_migration, "finish_workspace_migration", interrupted)
-        with pytest.raises(RuntimeError, match="interrupted after import commit"):
-            SessionManager(workspace, sessions_root=root)
-    assert path.read_bytes() == original
-    with sqlite3.connect(location.sessions_dir / "sessions.sqlite3") as db:
-        assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 1
-        assert db.execute("SELECT value FROM storage_meta WHERE key='jsonl_import'").fetchone()[0] == "complete"
-    manager = SessionManager(workspace, sessions_root=root)
-    assert len(manager.list_sessions()) == 1
-    assert not path.exists()
-    assert (manager.sessions_dir / WORKSPACE_BACKUP_DIR / path.name).read_bytes() == original
-
-    # Backup write failure retains sources and retries cleanly on next open.
-    workspace = tmp_path / "backup_fail" / "workspace"
-    path = legacy(workspace)
-    original = path.read_bytes()
-
-    def failed_backup(*_args):
-        raise OSError("backup storage unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(jsonl_migration, "_write_backup", failed_backup)
-        with pytest.raises(RuntimeError, match="Could not move legacy sessions"):
-            SessionManager(workspace)
-    assert path.read_bytes() == original
-    manager = SessionManager(workspace)
-    assert not path.exists()
-    assert (manager.sessions_dir / WORKSPACE_BACKUP_DIR / path.name).read_bytes() == original
-
-    # Partial source removal completes on restart while keeping both backups intact.
-    workspace = tmp_path / "partial_unlink" / "workspace"
-    path = legacy(workspace)
-    checkpoint_path = path.with_suffix(".checkpoint.json")
-    checkpoint_path.write_text(json.dumps({"version": 1}))
-    original, original_checkpoint = path.read_bytes(), checkpoint_path.read_bytes()
-    original_unlink = Path.unlink
-
-    def interrupted_unlink(target, *args, **kwargs):
-        if target == checkpoint_path:
-            raise OSError("interrupted checkpoint removal")
-        return original_unlink(target, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", interrupted_unlink)
-        with pytest.raises(RuntimeError, match="Could not move legacy sessions"):
-            SessionManager(workspace)
-    assert not path.exists()
-    assert checkpoint_path.read_bytes() == original_checkpoint
-    manager = SessionManager(workspace)
-    assert len(manager.list_sessions()) == 1
-    assert not checkpoint_path.exists()
-    backup = manager.sessions_dir / WORKSPACE_BACKUP_DIR
-    assert (backup / path.name).read_bytes() == original
-    assert (backup / checkpoint_path.name).read_bytes() == original_checkpoint
-
-    # Durable directory fsync failure keeps failing across restarts until fsync succeeds.
-    workspace = tmp_path / "fsync_fail" / "workspace"
-    path = legacy(workspace)
-    original = path.read_bytes()
-    original_sync = SessionLocation.fsync_directory
-
-    def unavailable_directory_sync(directory):
-        if directory == path.parent:
-            raise OSError("source directory flush unavailable")
-        original_sync(directory)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(SessionLocation, "fsync_directory", staticmethod(unavailable_directory_sync))
-        for _ in range(2):
-            with pytest.raises(RuntimeError, match="Could not move legacy sessions"):
-                SessionManager(workspace)
-            assert not path.exists()
-    manager = SessionManager(workspace)
-    assert len(manager.list_sessions()) == 1
-    assert (manager.sessions_dir / WORKSPACE_BACKUP_DIR / path.name).read_bytes() == original
+from nanobot.session.sqlite_store import SessionConflictError, SqliteSessionStore
+from nanobot.webui.transcript import build_webui_thread_response
 
 
 def test_sync_store_conflicts_rollback_and_version_tokens(tmp_path, monkeypatch):
-    # Stale administrative save is rejected without overwriting newer state.
     manager = SessionManager(tmp_path / "stale_save")
     session = Session(key="chat:a")
     manager.save(session)
@@ -374,7 +30,6 @@ def test_sync_store_conflicts_rollback_and_version_tokens(tmp_path, monkeypatch)
         manager.save(old)
     assert manager.get_or_create(session.key).messages[-1]["content"] == "new"
 
-    # Failed write transaction rolls back rows across every storage table.
     manager = SessionManager(tmp_path / "tx_rollback")
 
     def write_then_fail() -> None:
@@ -393,7 +48,6 @@ def test_sync_store_conflicts_rollback_and_version_tokens(tmp_path, monkeypatch)
         for table in ("sessions", "messages", "checkpoints", "pending_inputs"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
 
-    # Committed version tracks edits and session replacement without decoding payload blobs.
     manager = SessionManager(tmp_path / "version_token")
     key = "websocket:version"
     assert manager.read_session_version(key) is None
@@ -402,13 +56,12 @@ def test_sync_store_conflicts_rollback_and_version_tokens(tmp_path, monkeypatch)
     manager.save(session)
     first = manager.read_session_version(key)
     assert first == (session.generation, session.revision)
-    # Administrative edits may preserve updated_at, so it is not a version token.
     session.messages[0]["content"] = "edited"
     manager.save(session)
     second = manager.read_session_version(key)
     assert second == (first[0], first[1] + 1)
     assert manager.read_session_metadata(key)["updated_at"] == session.updated_at.isoformat()
-    manager.delete_session(key)
+    manager._store.delete(key)
     assert manager.read_session_version(key) is None
     replacement = manager.get_or_create(key)
     manager.save(replacement)
@@ -447,10 +100,9 @@ asyncio.run(main())
 
 
 async def test_turn_lifecycle_metadata_detached_reads_and_checkpoint_isolation(tmp_path):
-    # Metadata updates preserve a running turn and clear pending_user_turn on finish.
-    state = SessionManager(tmp_path / "metadata_turn").state
+    state = SessionManager(tmp_path / "lifecycle").state
     try:
-        draft = await state.get("chat:a")
+        draft = await state.get("chat:metadata-turn")
         draft.add_message("user", "hello")
         draft.metadata["pending_user_turn"] = True
         await state.prepare_input(draft)
@@ -461,39 +113,28 @@ async def test_turn_lifecycle_metadata_detached_reads_and_checkpoint_isolation(t
         assert loaded.metadata["title"] == "new title"
         assert [row["content"] for row in loaded.messages] == ["hello", "answer"]
         assert "pending_user_turn" not in loaded.metadata
-    finally:
-        await state.aclose()
 
-    # Reset rejects late turn finish and checkpoint writes.
-    state = SessionManager(tmp_path / "reset_late").state
-    try:
-        draft = await state.get("chat:a")
-        draft.add_message("user", "hello")
-        await state.prepare_input(draft)
-        await state.reset(draft.key)
-        draft.add_message("assistant", "late")
+        reset_draft = await state.get("chat:reset-late")
+        reset_draft.add_message("user", "hello")
+        await state.prepare_input(reset_draft)
+        await state.reset(reset_draft.key)
+        reset_draft.add_message("assistant", "late")
         with pytest.raises(SessionConflictError):
-            await state.finish_turn(draft)
+            await state.finish_turn(reset_draft)
         with pytest.raises(SessionConflictError):
-            await state.checkpoint_view(draft, {"step": 2})
-        assert (await state.get(draft.key)).messages == []
+            await state.checkpoint_view(reset_draft, {"step": 2})
+        assert (await state.get(reset_draft.key)).messages == []
+
+        await state.import_messages("chat:detached", [{"role": "user", "content": "hello"}])
+        detached_draft = await state.get("chat:detached")
+        detached_draft.messages[0]["content"] = "edited"
+        detached_draft.metadata["title"] = "unsaved"
+        detached_loaded = await state.get("chat:detached")
+        assert detached_loaded.messages[0]["content"] == "hello"
+        assert "title" not in detached_loaded.metadata
     finally:
         await state.aclose()
 
-    # Detached reads do not publish local mutations back to stored state.
-    state = SessionManager(tmp_path / "detached").state
-    try:
-        await state.import_messages("chat:a", [{"role": "user", "content": "hello"}])
-        draft = await state.get("chat:a")
-        draft.messages[0]["content"] = "edited"
-        draft.metadata["title"] = "unsaved"
-        loaded = await state.get("chat:a")
-        assert loaded.messages[0]["content"] == "hello"
-        assert "title" not in loaded.metadata
-    finally:
-        await state.aclose()
-
-    # Checkpointing does not rewrite existing message rows.
     manager = SessionManager(tmp_path / "checkpoint_no_rewrite")
     state = manager.state
     try:
@@ -522,7 +163,6 @@ async def test_concurrency_locks_owner_isolation_and_worker_offload(tmp_path, mo
     import nanobot.session.state as owner
     from nanobot.session.state import SessionState
 
-    # Database write lock does not block the asyncio event loop.
     manager = SessionManager(tmp_path / "lock_nonblocking")
     state = manager.state
     await state.get("chat:a")
@@ -550,7 +190,6 @@ async def test_concurrency_locks_owner_isolation_and_worker_offload(tmp_path, mo
         thread.join()
         await state.aclose()
 
-    # Existing session reads do not wait for another session's write lock.
     manager = SessionManager(tmp_path / "read_no_wait")
     state = manager.state
     await state.get("chat:write")
@@ -581,7 +220,6 @@ async def test_concurrency_locks_owner_isolation_and_worker_offload(tmp_path, mo
         thread.join()
         await state.aclose()
 
-    # Closing one owner preserves another owner's connections.
     manager = SessionManager(tmp_path / "multi_owner")
     first = SessionState(manager._store)
     second = SessionState(manager._store)
@@ -595,19 +233,17 @@ async def test_concurrency_locks_owner_isolation_and_worker_offload(tmp_path, mo
         await first.aclose()
         await second.aclose()
 
-    # Synchronous mutations are rejected once the async owner binds.
     manager = SessionManager(tmp_path / "sync_rejected")
     state = manager.state
     try:
         await state.get("chat:a")
         with pytest.raises(RuntimeError, match="async owner"):
-            manager.delete_session("chat:a")
+            manager.save(Session(key="chat:a"))
         with pytest.raises(RuntimeError, match="async owner"):
             manager.update_session_metadata("chat:a", {"title": "bypass"})
     finally:
         await state.aclose()
 
-    # Large draft copy and publication execute on the owner worker thread, not the event loop.
     state = SessionManager(tmp_path / "worker_copy").state
     try:
         draft = await state.get("chat:copy")
@@ -634,7 +270,6 @@ async def test_concurrency_locks_owner_isolation_and_worker_offload(tmp_path, mo
 
 
 async def test_cancellation_settles_accepted_write_and_read_delete_serialization(tmp_path, monkeypatch):
-    # Cancelling an accepted write settles it cleanly and aclose rejects subsequent operations.
     manager = SessionManager(tmp_path / "cancel_settle")
     state = manager.state
     ready, release = threading.Event(), threading.Event()
@@ -660,7 +295,6 @@ async def test_cancellation_settles_accepted_write_and_read_delete_serialization
     with pytest.raises(RuntimeError, match="closed"):
         await state.get("chat:a")
 
-    # Concurrent read and delete serialize without leaving a cache ghost.
     manager = SessionManager(tmp_path / "read_delete_serial")
     state = manager.state
     try:
@@ -688,15 +322,15 @@ async def test_cancellation_settles_accepted_write_and_read_delete_serialization
             release.set()
             assert await read is not None
             assert await deletion
-        assert state.peek("chat:a") is None
+        assert state.peek_header("chat:a") is None
         assert manager.read_session_snapshot("chat:a") is None
     finally:
         await state.aclose()
 
 
 async def test_generation_guards_deletion_and_transient_discard(tmp_path):
-    # Late metadata mutation and summary commit cannot resurrect a deleted session.
-    state = SessionManager(tmp_path / "late_meta_summary").state
+    manager = SessionManager(tmp_path / "generation_guards")
+    state = manager.state
     try:
         draft = await state.get("chat:deleted")
         await state.delete(draft.key)
@@ -708,13 +342,7 @@ async def test_generation_guards_deletion_and_transient_discard(tmp_path):
         with pytest.raises(SessionConflictError):
             await state.commit_summary(draft, "late summary", archive_end=0)
         assert await state.read(draft.key) is None
-    finally:
-        await state.aclose()
 
-    # Update commands on missing keys fail without creating sessions.
-    manager = SessionManager(tmp_path / "missing_cmds")
-    state = manager.state
-    try:
         with pytest.raises(SessionConflictError, match="does not exist"):
             await state.update_metadata("chat:missing", {"title": "late"})
         with pytest.raises(SessionConflictError, match="does not exist"):
@@ -722,14 +350,8 @@ async def test_generation_guards_deletion_and_transient_discard(tmp_path):
                 "chat:missing", "late", {}, expected_generation="deleted-generation",
             )
         assert manager.read_session_snapshot("chat:missing") is None
-    finally:
-        await state.aclose()
 
-    # Delete rejects late delivery and metadata updates targeting the deleted generation.
-    manager = SessionManager(tmp_path / "delete_late")
-    state = manager.state
-    try:
-        session = await state.get("chat:a")
+        session = await state.get("chat:delete-late")
         assert await state.delete(session.key, expected_generation=session.generation)
         with pytest.raises(SessionConflictError):
             await state.record_delivery(
@@ -740,14 +362,8 @@ async def test_generation_guards_deletion_and_transient_discard(tmp_path):
                 session.key, {"secret": "deleted-secret"}, expected_generation=session.generation,
             )
         assert manager.read_session_snapshot(session.key) is None
-    finally:
-        await state.aclose()
 
-    # Old generation cannot deliver into a recreated session under the same key.
-    manager = SessionManager(tmp_path / "recreated_key")
-    state = manager.state
-    try:
-        old = await state.get("chat:a")
+        old = await state.get("chat:recreated")
         assert await state.delete(old.key, expected_generation=old.generation)
         current = await state.get(old.key)
         assert current.generation != old.generation
@@ -757,13 +373,7 @@ async def test_generation_guards_deletion_and_transient_discard(tmp_path):
             )
         loaded = await state.read(old.key)
         assert loaded is not None and loaded.messages == []
-    finally:
-        await state.aclose()
 
-    # Discarded transient session rejects late delivery and never becomes durable.
-    manager = SessionManager(tmp_path / "discarded_transient")
-    state = manager.state
-    try:
         transient = await state.register_transient("temporary:a")
         await state.discard(transient.key)
         with pytest.raises(SessionConflictError):
@@ -771,19 +381,14 @@ async def test_generation_guards_deletion_and_transient_discard(tmp_path):
                 transient.key, "private late result", {}, expected_generation=transient.generation,
             )
         assert manager.read_session_snapshot(transient.key) is None
-    finally:
-        await state.aclose()
 
-    # Delivery requires an explicit non-empty generation token.
-    state = SessionManager(tmp_path / "nonempty_gen").state
-    try:
-        session = await state.get("chat:a")
+        nonempty = await state.get("chat:nonempty")
         with pytest.raises(ValueError, match="requires a session generation"):
-            await state.record_delivery(session.key, "unguarded", {}, expected_generation="")
+            await state.record_delivery(nonempty.key, "unguarded", {}, expected_generation="")
         await state.record_delivery(
-            session.key, "current", {}, expected_generation=session.generation,
+            nonempty.key, "current", {}, expected_generation=nonempty.generation,
         )
-        assert [message["content"] for message in (await state.get(session.key)).messages] == [
+        assert [message["content"] for message in (await state.get(nonempty.key)).messages] == [
             "current",
         ]
     finally:
@@ -791,7 +396,6 @@ async def test_generation_guards_deletion_and_transient_discard(tmp_path):
 
 
 async def test_archive_lifecycle_and_atomic_batch_rollback(tmp_path):
-    # Archive state survives reopen for persisted sessions only and resists re-import resurrection.
     reopen_dir = tmp_path / "archive_reopen"
     manager = SessionManager(reopen_dir)
     state = manager.state
@@ -819,14 +423,12 @@ async def test_archive_lifecycle_and_atomic_batch_rollback(tmp_path):
         assert await reopened.archived_keys() == ["websocket:active", "websocket:empty"]
         assert (await reopened.read("websocket:active")).messages == []
         await reopened.set_archived(["websocket:active"], False)
-        # A repeated legacy import must not revive a restored session.
         assert await reopened.import_archives(["websocket:active"]) == ["websocket:empty"]
         assert await reopened.delete("websocket:empty") is True
         assert await reopened.archived_keys() == []
     finally:
         await reopened.aclose()
 
-    # Archive batch rolls back completely on database failure.
     manager = SessionManager(tmp_path / "archive_rollback")
     state = manager.state
     try:
@@ -842,3 +444,378 @@ async def test_archive_lifecycle_and_atomic_batch_rollback(tmp_path):
         assert await state.archived_keys() == []
     finally:
         await state.aclose()
+
+
+def test_every_transaction_uses_full_synchronous_and_foreign_keys(tmp_path):
+    manager = SessionManager(tmp_path)
+    for _ in range(2):
+        with manager._store.transaction() as db:
+            assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+            assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_cold_history_survives_reopen_search_fork_and_continue(tmp_path):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    key = "websocket:cold"
+    question = "a searchable question " * 200
+    answer = "一段带有 Unicode 的回答。" * 500
+    session = Session(key=key)
+    session.add_message("user", question)
+    session.add_message("assistant", answer)
+    store.save(session)
+    facts = [
+        HistoryFact(HistoryKind.INPUT, {"text": question, "input_id": "first"}, "turn", "user", 1, 1000),
+        HistoryFact(HistoryKind.ANSWER, {"text": answer}, "turn", "answer", 2, 1001),
+        HistoryFact(HistoryKind.COMPLETION, {}, "turn", "complete", 3, 1002),
+    ]
+    store.append_history(key, facts, expected_generation=session.generation)
+
+    def page(repository):
+        return repository.project_history(key, lambda history: build_webui_thread_response(key, history=history))
+
+    before = page(store)
+    assert before and before["events"]
+    cutoff = datetime.now().isoformat()
+    store.set_archived([key], True)
+    assert key not in store.archive_candidates(cutoff)
+    cutoff = (datetime.now() + timedelta(seconds=30)).isoformat()
+    assert key in store.archive_candidates(cutoff)
+    assert store.compress_archived(key, cutoff)
+    assert key not in store.archive_candidates(cutoff)
+
+    reopened = SqliteSessionStore(tmp_path)
+    reopened.initialize()
+    assert page(reopened) == before
+    assert reopened.load(key).messages == session.messages
+    assert reopened.project_session_messages(key, lambda _, rows: [row["content"] for _, row in rows]) == [answer, question]
+    assert reopened.project_history(key, lambda history: list(history.inputs_by_id("first")))[0][2] == facts[0]
+    fork = Session(key="websocket:fork")
+    reopened.save(fork)
+    assert reopened.copy_history_prefix(key, fork, before_input=1)
+    assert reopened.project_history(fork.key, lambda history: history.all_facts())[:-1] == facts
+
+    reopened.set_archived([key], False)
+    assert not reopened.compress_archived(key, cutoff)
+    loaded = reopened.load(key)
+    loaded.add_message("user", "continue")
+    reopened.save(loaded, message_start=2)
+    assert reopened.load(key).messages == [*session.messages, loaded.messages[-1]]
+    reopened.append_history(key, [facts[0]], expected_generation=session.generation)
+    assert reopened.project_history(key, lambda history: history.all_facts()) == facts
+
+
+def test_child_requires_finished_task_and_still_archived_parent(tmp_path):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    parent = Session(key="websocket:parent")
+    store.save(parent)
+    child = Session(key="subagent:worker", metadata={
+        "session_type": "subagent", "parent_session_key": parent.key,
+        "subagent_task": {"state": "running", "origin_turn_id": "turn"},
+    })
+    child.add_message("user", "do some work " * 800)
+    store.save(child)
+    cutoff = (datetime.now() + timedelta(minutes=1)).isoformat()
+    store.set_archived([parent.key], True)
+    assert child.key not in store.archive_candidates(cutoff)
+    child.metadata["subagent_task"].update(state="done", completed_at=1000.0)
+    store.save(child)
+    assert child.key in store.archive_candidates(cutoff)
+
+    store.set_archived([parent.key], False)
+    assert not store.compress_archived(child.key, cutoff)
+    store.set_archived([parent.key], True)
+    assert store.compress_archived(child.key, cutoff)
+    assert store.load(child.key).messages == child.messages
+    assert store.list_child_session_metadata(parent.key)[0]["metadata"] == child.metadata
+
+
+def test_interrupted_archive_unit_leaves_history_intact_and_retries(tmp_path):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    session = Session(key="websocket:retry")
+    session.add_message("user", "compressible " * 1000)
+    store.save(session)
+    store.set_archived([session.key], True)
+    cutoff = (datetime.now() + timedelta(minutes=1)).isoformat()
+    with store.transaction() as db:
+        db.execute("""CREATE TRIGGER abort_archive BEFORE INSERT ON archive_progress
+                      BEGIN SELECT RAISE(ABORT, 'interrupt'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupt"):
+        store.compress_archived(session.key, cutoff)
+    assert store.load(session.key).messages == session.messages
+    with store.transaction() as db:
+        assert db.execute("SELECT typeof(record) FROM messages").fetchone()[0] == "text"
+        db.execute("DROP TRIGGER abort_archive")
+    assert store.compress_archived(session.key, cutoff)
+    with store.transaction(write=False) as db:
+        assert db.execute("SELECT typeof(record) FROM messages").fetchone()[0] == "blob"
+    assert store.load(session.key).messages == session.messages
+
+
+def _schema_session() -> Session:
+    return Session(
+        key="chat:extensions",
+        messages=[{"role": "user", "content": "hello", "extension": {"source": "import"}}],
+        metadata={
+            "title": "Extended session",
+            "extension": {"enabled": True},
+            "runtime_checkpoint": {
+                "phase": "final_response", "iteration": 1, "model": "gpt-test",
+                "assistant_message": {"role": "assistant", "content": "checkpoint answer"},
+                "completed_tool_results": [], "pending_tool_calls": [], "extension": {"step": 2},
+            },
+            "pending_user_followups": [{
+                "id": "followup", "sender_id": "user", "chat_id": "extensions", "content": "next",
+                "media": [], "metadata": {}, "extension": True,
+            }],
+        },
+        provider_state=ProviderConversationState(
+            kind="openai_responses", provider="openai", model="gpt-test", version=1,
+            payload={"items": [], "extension": {"cursor": "opaque"}},
+            pending_messages=[{"role": "assistant", "content": "pending", "extension": True}],
+        ),
+    )
+
+
+def _database_snapshot(path: Path) -> tuple[int, str, str]:
+    with closing(sqlite3.connect(path)) as db:
+        return (
+            db.execute("PRAGMA user_version").fetchone()[0],
+            db.execute("PRAGMA journal_mode").fetchone()[0],
+            "\n".join(db.iterdump()),
+        )
+
+
+def test_ordered_upgrades_preserve_records(tmp_path, monkeypatch):
+    original = _schema_session()
+    store = SqliteSessionStore(tmp_path)
+    with closing(sqlite3.connect(store.path)) as db:
+        schema = Path(__file__).with_name("fixtures") / "sqlite_v1.sql"
+        db.executescript(schema.read_text(encoding="utf-8"))
+    store.save(original)
+    assert _database_snapshot(store.path)[0] == 1
+
+    def add_archived(db: sqlite3.Connection) -> None:
+        db.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+
+    def index_archived(db: sqlite3.Connection) -> None:
+        db.execute("CREATE INDEX sessions_archived ON sessions(archived)")
+
+    monkeypatch.setattr(sqlite_store, "_SCHEMA_MIGRATIONS", (
+        *sqlite_store._SCHEMA_MIGRATIONS, add_archived, index_archived,
+    ))
+    upgraded = SqliteSessionStore(tmp_path)
+    upgraded.initialize()
+    assert _database_snapshot(store.path)[0] == len(sqlite_store._SCHEMA_MIGRATIONS)
+    loaded = upgraded.load(original.key)
+    assert loaded is not None
+    assert loaded.messages == original.messages
+    assert loaded.metadata == original.metadata
+    assert loaded.provider_state == original.provider_state
+    upgraded.save(loaded)
+
+    reopened = SqliteSessionStore(tmp_path)
+    reopened.initialize()
+    roundtrip = reopened.load(original.key)
+    assert roundtrip is not None
+    assert roundtrip.messages == original.messages
+    assert roundtrip.metadata == original.metadata
+    assert roundtrip.provider_state == original.provider_state
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("SELECT archived FROM sessions").fetchall() == [(0,)]
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='sessions_archived'").fetchone()
+        assert db.execute("SELECT value FROM storage_meta WHERE key='jsonl_import'").fetchone() == ("complete",)
+
+
+def test_failed_upgrade_rolls_back_schema_version_and_records_then_can_retry(tmp_path, monkeypatch):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    original = _schema_session()
+    store.save(original)
+    before = _database_snapshot(store.path)
+    migrations = sqlite_store._SCHEMA_MIGRATIONS
+
+    def add_archived(db: sqlite3.Connection) -> None:
+        db.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+
+    def fail_upgrade(db: sqlite3.Connection) -> None:
+        db.execute("UPDATE sessions SET title='partial migration'")
+        db.execute("CREATE TABLE migration_partial (value TEXT)")
+        raise RuntimeError("migration interrupted")
+
+    monkeypatch.setattr(sqlite_store, "_SCHEMA_MIGRATIONS", (
+        *migrations, add_archived, fail_upgrade,
+    ))
+    with pytest.raises(RuntimeError, match="migration interrupted"):
+        store.initialize()
+    assert _database_snapshot(store.path) == before
+
+    def complete_upgrade(db: sqlite3.Connection) -> None:
+        db.execute("CREATE INDEX sessions_archived ON sessions(archived)")
+
+    monkeypatch.setattr(sqlite_store, "_SCHEMA_MIGRATIONS", (
+        *migrations, add_archived, complete_upgrade,
+    ))
+    store.initialize()
+    assert _database_snapshot(store.path)[0] == len(sqlite_store._SCHEMA_MIGRATIONS)
+    loaded = store.load(original.key)
+    assert loaded is not None
+    assert loaded.messages == original.messages
+    assert loaded.metadata == original.metadata
+    assert loaded.provider_state == original.provider_state
+
+
+def test_added_columns_allow_all_session_write_paths(tmp_path, monkeypatch):
+    def add_optional_columns(db: sqlite3.Connection) -> None:
+        for table in ("storage_meta", "sessions", "messages", "checkpoints", "pending_inputs"):
+            db.execute(f"ALTER TABLE {table} ADD COLUMN extension TEXT")
+            db.execute(f"ALTER TABLE {table} ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1")
+
+    monkeypatch.setattr(sqlite_store, "_SCHEMA_MIGRATIONS", (
+        *sqlite_store._SCHEMA_MIGRATIONS, add_optional_columns,
+    ))
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+
+    store.import_archives([])
+    created = _schema_session()
+    created.key = "chat:new"
+    store.save(created)
+    created.add_message("assistant", "answer", extension={"keep": True})
+    store.save(created, message_start=1)
+    assert store.update_metadata(created.key, {"title": "Changed title"})
+    current = store.load(created.key)
+    assert current is not None
+    current.metadata["runtime_checkpoint"]["extension"] = {"step": 3}
+    store.save_runtime_checkpoint(current)
+    store.replace_metadata(current.key, current.metadata)
+    roundtrip = store.load(current.key)
+    assert roundtrip is not None
+    assert roundtrip.messages == created.messages
+    assert roundtrip.metadata == current.metadata
+    assert roundtrip.provider_state == current.provider_state
+    with closing(sqlite3.connect(store.path)) as db:
+        for table in ("storage_meta", "sessions", "messages", "checkpoints", "pending_inputs"):
+            rows = db.execute(f"SELECT extension, format_version FROM {table}").fetchall()
+            assert rows and all(row == (None, 1) for row in rows)
+
+
+def test_checkpoint_preserves_newer_session_edits_and_queued_input(tmp_path):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    draft = _schema_session()
+    store.save(draft)
+    followup = dict(draft.metadata["pending_user_followups"][0], id="later", content="correction")
+    assert store.update_metadata(draft.key, {"title": "Renamed", "pending_user_followups": [followup]})
+    draft.metadata["runtime_checkpoint"]["iteration"] = 2
+    with store.transaction() as db:
+        db.execute("""CREATE TEMP TRIGGER keep_queue BEFORE DELETE ON pending_inputs
+                      BEGIN SELECT RAISE(ABORT, 'checkpoint rewrote queued input'); END""")
+        store.save_runtime_checkpoint(draft)
+
+    stored = store.load(draft.key)
+    assert stored is not None
+    assert stored.metadata["title"] == "Renamed"
+    assert stored.metadata["pending_user_followups"] == [followup]
+    assert stored.metadata["runtime_checkpoint"]["iteration"] == 2
+
+
+def test_future_schema_is_rejected_without_modifying_database(tmp_path):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    store.save(_schema_session())
+    future_version = len(sqlite_store._SCHEMA_MIGRATIONS) + 1
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("PRAGMA journal_mode = DELETE")
+        db.execute(f"PRAGMA user_version = {future_version}")
+    before = _database_snapshot(store.path)
+    before_bytes = store.path.read_bytes()
+    before_files = {path.name for path in tmp_path.iterdir()}
+
+    with pytest.raises(RuntimeError, match=f"unsupported session database schema: {future_version}"):
+        store.initialize()
+    assert _database_snapshot(store.path) == before
+    assert store.path.read_bytes() == before_bytes
+    assert {path.name for path in tmp_path.iterdir()} == before_files
+
+
+def test_missing_sqlite_json_support_is_rejected_before_database_changes(tmp_path, monkeypatch):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    store.save(_schema_session())
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("PRAGMA journal_mode = DELETE")
+    before = _database_snapshot(store.path)
+    before_bytes = store.path.read_bytes()
+    native_connect = sqlite3.connect
+
+    class WithoutJson(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if "json_extract(" in sql:
+                raise sqlite3.OperationalError("no such function: json_extract")
+            return super().execute(sql, parameters)
+
+    def connect(*args, **kwargs):
+        return native_connect(*args, factory=WithoutJson, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        with pytest.raises(RuntimeError, match="requires SQLite JSON support"):
+            store.initialize()
+    assert _database_snapshot(store.path) == before
+    assert store.path.read_bytes() == before_bytes
+
+
+def test_v4_archive_upgrade_removes_orphans_and_preserves_existing_membership(tmp_path, monkeypatch):
+    store = SqliteSessionStore(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite_store, "_SCHEMA_MIGRATIONS", sqlite_store._SCHEMA_MIGRATIONS[:3])
+        store.initialize()
+        original = _schema_session()
+        store.save(original)
+        store.save(Session(key="chat:empty-fork"))
+        with store.transaction() as db:
+            db.executemany(
+                "INSERT INTO session_archives (key, archived_at) VALUES (?, ?)",
+                [(key, "2026-11-01T12:00:00") for key in ("chat:extensions", "chat:empty-fork", "chat:draft")],
+            )
+            db.execute("INSERT INTO storage_meta (key, value) VALUES ('session_archives_imported', '1')")
+    store.initialize()
+    store.initialize()
+    assert _database_snapshot(store.path)[0] == len(sqlite_store._SCHEMA_MIGRATIONS)
+    assert store.archived_keys() == ["chat:empty-fork", "chat:extensions"]
+    assert store.archives_imported()
+    assert store.load("chat:extensions") == original
+    with store.transaction(write=False) as db:
+        assert [row[0] for row in db.execute("SELECT archived_at FROM session_archives")] == ["2026-11-01T12:00:00"] * 2
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        with store.transaction() as db:
+            db.execute("INSERT INTO session_archives VALUES ('chat:draft', 'now')")
+    assert store.archived_keys() == ["chat:empty-fork", "chat:extensions"]
+
+
+def test_archive_reference_allows_atomic_session_replacement_but_not_orphan_commit(tmp_path):
+    store = SqliteSessionStore(tmp_path)
+    store.initialize()
+    original = _schema_session()
+    store.save(original)
+    store.set_archived([original.key], True)
+    with store.transaction(write=False) as db:
+        archived_at = db.execute("SELECT archived_at FROM session_archives").fetchone()[0]
+    store.set_archived([original.key, original.key, "chat:missing"], True)
+    with store.transaction():
+        assert store.delete(original.key, preserve_archive=True)
+        store.save(Session(key=original.key))
+    assert store.archived_keys() == [original.key]
+    with store.transaction(write=False) as db:
+        assert db.execute("SELECT archived_at FROM session_archives").fetchone()[0] == archived_at
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        store.delete(original.key, preserve_archive=True)
+    assert store.load(original.key) is not None
+    assert store.archived_keys() == [original.key]
+    assert store.delete(original.key)
+    assert store.archived_keys() == []

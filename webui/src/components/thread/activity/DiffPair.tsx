@@ -20,7 +20,6 @@ function DiffValue({ sign, value, live, className }: { sign: string; value: numb
     previous.current = safeValue;
     const node = track.current;
     if (old === safeValue || !live || !node?.animate || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    // Both numbers ride the same strip; increases in signed value travel up.
     const forwards = sign === "+" ? safeValue > old : safeValue < old;
     node.dataset.previous = String(old);
     node.dataset.roll = forwards ? "up" : "down";
@@ -39,6 +38,7 @@ function DiffValue({ sign, value, live, className }: { sign: string; value: numb
       clear();
     };
   }, [safeValue, live, sign]);
+  if (safeValue === 0) return null;
   return (
     <span className={cn("inline-flex items-baseline leading-[inherit]", className)} aria-label={`${sign}${safeValue}`}>
       <span className="sr-only">{sign}{safeValue}</span>

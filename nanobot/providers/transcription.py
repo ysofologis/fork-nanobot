@@ -1,11 +1,3 @@
-"""Provider-specific voice transcription adapters.
-
-This module only knows how to call external transcription APIs such as Groq,
-OpenAI Whisper, OpenRouter, Xiaomi MiMo ASR, and AssemblyAI. Product-level config fallback,
-WebUI upload validation, and channel integration live in
-``nanobot.audio.transcription``.
-"""
-
 import asyncio
 import base64
 import json
@@ -44,10 +36,10 @@ _FORMAT_ALIASES = {
 
 
 def _resolve_endpoint(path: str, api_base: str | None, default_url: str) -> str:
-    """Accept either a chat-style base URL or an already complete endpoint (#3637)."""
     if not api_base:
         return default_url
     base = api_base.rstrip("/")
+    # A full transcription endpoint in api_base would otherwise get the path twice (#3637).
     return base if base.endswith(path) else f"{base}/{path}"
 
 
@@ -73,12 +65,9 @@ def _audio_format(path: Path) -> str:
     return _FORMAT_ALIASES.get(ext, ext)
 
 
-# Up to 3 retries (4 attempts total) with exponential backoff on transient
-# failures. Whisper endpoints occasionally return 502/503 under load, and
-# mobile-network transcription callers hit sporadic connect/read errors.
-# Without this, a voice message silently becomes the empty string.
 _MAX_RETRIES = 3
 _BACKOFF_S = (1.0, 2.0, 4.0)
+# Whisper can return transient 502/503 under load, losing the voice transcript on a single try.
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 _RETRYABLE_EXCEPTIONS = (
     httpx.TimeoutException,
@@ -163,7 +152,6 @@ async def _request_json_with_retry(
             )
             return None
         return cast(dict[str, Any], payload)
-    return None
 
 
 async def _post_transcription_with_retry(
@@ -176,16 +164,6 @@ async def _post_transcription_with_retry(
     provider_label: str,
     language: str | None = None,
 ) -> str:
-    """POST an audio file for transcription, retrying on transient errors.
-
-    Retries on connect/read/timeout failures and on 408/429/5xx responses.
-    Other errors (including 4xx such as 401/403) return "" immediately — the
-    caller's config is wrong and retrying only wastes quota.
-
-    When ``language`` is provided, it is forwarded as the ``language``
-    multipart field on every attempt (the dict is rebuilt per attempt so the
-    same field is present on retries).
-    """
     headers = {"Authorization": f"Bearer {api_key}"}
 
     def build_request() -> dict[str, Any]:
@@ -194,7 +172,8 @@ async def _post_transcription_with_retry(
             "model": (None, model),
         }
         if language:
-            files["language"] = (None, language)
+            field = "languages[]" if provider_label == "OpenAI" and model == "gpt-transcribe" else "language"
+            files[field] = (None, language)
         return {"url": url, "headers": headers, "files": files, "timeout": 60.0}
 
     return await _post_with_retry(build_request, provider_label, _text_from_transcription_payload)
@@ -308,7 +287,6 @@ async def _post_stepfun_asr_with_retry(
 
     async with httpx.AsyncClient() as client:
         async def request_once() -> str | None:
-            # The entire stream closes before the owner decides whether to wait.
             async with client.stream(
                 "POST", url, headers=headers, json=body, timeout=60.0
             ) as resp:
@@ -406,8 +384,6 @@ def _assemblyai_speech_models(model: str | None) -> list[str]:
 
 
 class AssemblyAITranscriptionProvider:
-    """Voice transcription provider using AssemblyAI's asynchronous REST API."""
-
     def __init__(
         self,
         api_key: str | None = None,
@@ -501,8 +477,6 @@ class AssemblyAITranscriptionProvider:
 
 
 class _SingleRequestTranscriptionProvider:
-    """Validate and read the recording once before the provider-specific request."""
-
     _label: str
     _key_env: str
     _base_env: str | None = None
@@ -554,19 +528,15 @@ class _SingleRequestTranscriptionProvider:
 
 
 class OpenAITranscriptionProvider(_SingleRequestTranscriptionProvider):
-    """Voice transcription provider using OpenAI's Whisper API."""
-
     _label = "OpenAI"
     _key_env = "OPENAI_API_KEY"
-    _default_model = "whisper-1"
+    _default_model = "gpt-transcribe"
 
     _base_env = "OPENAI_TRANSCRIPTION_BASE_URL"
     _default_url = "https://api.openai.com/v1/audio/transcriptions"
 
 
 class GroqTranscriptionProvider(_SingleRequestTranscriptionProvider):
-    """Voice transcription provider using Groq's Whisper API."""
-
     _label = "Groq"
     _key_env = "GROQ_API_KEY"
     _default_model = "whisper-large-v3"
@@ -576,8 +546,6 @@ class GroqTranscriptionProvider(_SingleRequestTranscriptionProvider):
 
 
 class OpenRouterTranscriptionProvider(_SingleRequestTranscriptionProvider):
-    """Voice transcription provider using OpenRouter's speech-to-text endpoint."""
-
     _label = "OpenRouter"
     _key_env = "OPENROUTER_API_KEY"
     _default_model = "openai/whisper-1"
@@ -588,8 +556,6 @@ class OpenRouterTranscriptionProvider(_SingleRequestTranscriptionProvider):
 
 
 class XiaomiMiMoTranscriptionProvider(_SingleRequestTranscriptionProvider):
-    """Voice transcription provider using Xiaomi MiMo ASR."""
-
     _label = "Xiaomi MiMo"
     _key_env = "MIMO_API_KEY"
     _default_model = "mimo-v2.5-asr"
@@ -601,8 +567,6 @@ class XiaomiMiMoTranscriptionProvider(_SingleRequestTranscriptionProvider):
 
 
 class StepFunTranscriptionProvider(_SingleRequestTranscriptionProvider):
-    """Voice transcription provider using StepFun ASR SSE endpoint."""
-
     _label = "StepFun"
     _key_env = "STEPFUN_API_KEY"
     _default_model = "stepaudio-2.5-asr"

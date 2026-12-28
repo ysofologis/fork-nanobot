@@ -1,15 +1,19 @@
+from __future__ import annotations
+
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
-from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
-from nanobot.config.schema import Config
+if TYPE_CHECKING:
+    from pydantic import ValidationError
+
+    from nanobot.config.schema import Config
 
 __all__ = [
-    "_load_config_for_cli",
     "_load_inspection_config",
     "_load_runtime_config",
     "_migrate_cron_store",
@@ -108,24 +112,6 @@ def _print_agent_start_error(error: ValueError) -> None:
     _print_model_setup_steps(get_config_path())
 
 
-def _load_config_for_cli(
-    config_path: Path | None = None,
-    *,
-    resolve_env: bool = False,
-) -> Config:
-    from nanobot.config.errors import ConfigLoadError
-    from nanobot.config.loader import load_config, resolve_config_env_vars
-
-    try:
-        loaded = load_config(config_path)
-        if resolve_env:
-            loaded = resolve_config_env_vars(loaded)
-        return loaded
-    except ConfigLoadError as exc:
-        _print_config_error(exc)
-        raise typer.Exit(1) from exc
-
-
 def resolve_launch_selectors(
     config: str | None, workspace: str | None, *, live: tuple[str | None, str | None] | None = None,
 ) -> tuple[str | None, str | None]:
@@ -142,7 +128,8 @@ def resolve_launch_selectors(
 
 
 def _load_runtime_config(config: str | None = None, workspace: str | None = None) -> Config:
-    from nanobot.config.loader import set_config_path
+    from nanobot.config.errors import ConfigLoadError
+    from nanobot.config.loader import load_config, resolve_config_env_vars, set_config_path
     from nanobot.providers import langfuse
 
     config_path = None
@@ -154,7 +141,11 @@ def _load_runtime_config(config: str | None = None, workspace: str | None = None
         set_config_path(config_path)
         console.print(f"[dim]Using config: {config_path}[/dim]")
 
-    loaded = _load_config_for_cli(config_path, resolve_env=True)
+    try:
+        loaded = resolve_config_env_vars(load_config(config_path))
+    except ConfigLoadError as exc:
+        _print_config_error(exc)
+        raise typer.Exit(1) from exc
     if workspace:
         loaded.agents.defaults.workspace = workspace
     _validate_session_storage(loaded, workspace_override=workspace)
@@ -214,7 +205,7 @@ def _load_inspection_config(
     return display_path, loaded
 
 
-def _migrate_cron_store(config: "Config") -> None:
+def _migrate_cron_store(config: Config) -> None:
     from nanobot.config.paths import get_cron_dir
 
     legacy_path = get_cron_dir() / "jobs.json"

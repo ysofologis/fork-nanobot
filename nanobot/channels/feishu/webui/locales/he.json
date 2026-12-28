@@ -23,8 +23,7 @@
         "label": "כללים לקבוצות",
         "choices": {
           "mention": "אזכורים בלבד",
-          "open": "כל ההודעות",
-          "allowlist": "רשימת מורשים"
+          "open": "כל ההודעות"
         }
       },
       "allowFrom": {
@@ -83,6 +82,15 @@
     "waiting": "בהמתנה לאישור…",
     "connected": "החיבור ל־Feishu פעיל.",
     "stopped": "החיבור הופסק.",
-    "connecting": "החיבור מתבצע…"
+    "expired": "תוקף החיבור ל-Feishu פג. התחל מחדש.",
+    "failed": "החיבור ל-Feishu נכשל. אפשר לנסות שוב.",
+    "connecting": "החיבור מתבצע…",
+    "reauthorize": "אשר מחדש",
+    "removeAssistant": "הסר",
+    "removeAssistantLabel": "הסר את {{name}}",
+    "removeAssistantTitle": "להסיר את {{name}}?",
+    "removeAssistantDescription": "פעולה זו תעצור ותסיר את העוזר הזה ואת המשתמשים המשויכים אליו. עוזרי Feishu אחרים לא יושפעו.",
+    "removeLastAssistantDescription": "פעולה זו תעצור את העוזר ותנקה את פרטי ההתחברות ל-Feishu ואת המשתמשים המשויכים. תוכל לאשר שוב מאוחר יותר.",
+    "removeAssistantConfirm": "הסר עוזר"
   }
 }

@@ -1,17 +1,35 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { memo, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentActivityCluster } from "@/components/thread/AgentActivityCluster";
 import { ExecSessionCommandsContext } from "@/components/thread/activity/exec-session-context";
+import { TrajectoryScrollRail } from "@/components/thread/activity/TrajectoryScrollRail";
+import { SubagentTasksContext, type SubagentTasksContextValue } from "@/components/thread/subagent-tasks-context";
 import { preloadMarkdownText } from "@/components/MarkdownText";
+import { ThreadToastViewport, ToastProvider } from "@/components/ui/toast";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { McpCatalogContext } from "@/hooks/useMcpPresetCatalog";
+import { ThreadVisibilityContext } from "@/hooks/useThreadVisibility";
 import { getToolsCatalog } from "@/lib/tools-catalog-cache";
 import { setAppLanguage } from "@/i18n";
 import { DEFAULT_LOCAL_PREFS, LOCAL_PREFS_STORAGE_KEY, writeLocalPreferences } from "@/lib/local-preferences";
+import type { ObservedSubagentTask } from "@/lib/subagent-tasks";
 import type { CliAppInfo, McpPresetInfo, UIMessage } from "@/lib/types";
 
-function openLiveActivity() {
-  fireEvent.click(screen.getByRole("button", { name: /^Working for / }));
+function getActivityDisclosure() {
+  const button = document.querySelector<HTMLButtonElement>("button[data-thread-disclosure]");
+  if (!button) throw new Error("Activity disclosure button not found");
+  return button;
+}
+
+function openLiveActivity(expectedName?: RegExp | string) {
+  const button = expectedName
+    ? screen.getByRole("button", { name: expectedName })
+    : getActivityDisclosure();
+  fireEvent.click(button);
+  return button;
 }
 
 function resetSubScenario() {
@@ -20,10 +38,106 @@ function resetSubScenario() {
   localStorage.removeItem(LOCAL_PREFS_STORAGE_KEY);
 }
 
-// These DOM tests exercise disclosure/source contracts; the real shadow renderer runs in browser tests.
+const renderCounts = vi.hoisted(() => ({
+  shell: 0,
+  timeline: 0,
+  pinnedRail: 0,
+  miniGraph: 0,
+  scrollRail: 0,
+  wheel: 0,
+}));
+
+function resetRenderCounts() {
+  renderCounts.shell = 0;
+  renderCounts.timeline = 0;
+  renderCounts.pinnedRail = 0;
+  renderCounts.miniGraph = 0;
+  renderCounts.scrollRail = 0;
+  renderCounts.wheel = 0;
+}
+
+function instrumentComponent<P extends object>(
+  component: unknown,
+  onRender: () => void,
+) {
+  const maybeMemo = component as {
+    type?: (props: P) => ReactNode;
+    compare?: ((prevProps: Readonly<P>, nextProps: Readonly<P>) => boolean) | null;
+  };
+  if (maybeMemo && typeof maybeMemo === "object" && typeof maybeMemo.type === "function") {
+    const Inner = maybeMemo.type;
+    const Wrapped = (props: P) => {
+      onRender();
+      return Inner(props);
+    };
+    Wrapped.displayName = Inner.name || "InstrumentedMemo";
+    return memo(Wrapped, maybeMemo.compare ?? undefined);
+  }
+  const Fn = component as (props: P) => ReactNode;
+  const Wrapped = (props: P) => {
+    onRender();
+    return Fn(props);
+  };
+  Wrapped.displayName = Fn.name || "InstrumentedComponent";
+  return Wrapped;
+}
+
 vi.mock("@/components/thread/activity/DiffSyntaxHighlight", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/thread/activity/DiffSyntaxHighlight")>();
   return { ...actual, DiffSyntaxHighlight: actual.PlainDiffLines };
+});
+
+vi.mock("@/components/thread/activity/ThinkingReasoningShell", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/thread/activity/ThinkingReasoningShell")>();
+  return {
+    ...actual,
+    ThinkingReasoningShell: instrumentComponent(actual.ThinkingReasoningShell, () => {
+      renderCounts.shell += 1;
+    }),
+  };
+});
+
+vi.mock("@/components/thread/activity/TrajectoryTimeline", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/thread/activity/TrajectoryTimeline")>();
+  return {
+    ...actual,
+    TrajectoryTimeline: instrumentComponent(actual.TrajectoryTimeline, () => {
+      renderCounts.timeline += 1;
+    }),
+    PinnedFileCommitsRail: instrumentComponent(actual.PinnedFileCommitsRail, () => {
+      renderCounts.pinnedRail += 1;
+    }),
+  };
+});
+
+vi.mock("@/components/thread/activity/TrajectoryMiniGraph", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/thread/activity/TrajectoryMiniGraph")>();
+  return {
+    ...actual,
+    TrajectoryMiniGraph: instrumentComponent(actual.TrajectoryMiniGraph, () => {
+      renderCounts.miniGraph += 1;
+    }),
+  };
+});
+
+vi.mock("@/components/thread/activity/TrajectoryScrollRail", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/thread/activity/TrajectoryScrollRail")>();
+  return {
+    ...actual,
+    TrajectoryScrollRail: instrumentComponent(actual.TrajectoryScrollRail, () => {
+      renderCounts.scrollRail += 1;
+    }),
+  };
+});
+
+vi.mock("@/components/thread/activity/LatestActivityWheel", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/thread/activity/LatestActivityWheel")>();
+  return {
+    ...actual,
+    LatestActivityWheel: instrumentComponent(actual.LatestActivityWheel, () => {
+      renderCounts.wheel += 1;
+    }),
+  };
 });
 
 const BLENDER_CLI_APP: CliAppInfo = {
@@ -123,7 +237,6 @@ describe("AgentActivityCluster", () => {
     const sessionLine = `exec_session(${JSON.stringify({ session_id: id })})`;
     const readLine = 'read_file({"path":"README.md"})';
 
-    // Repeated session observations in call order with original command and redacted secret
     {
       const messages: UIMessage[] = [{
         id: "session-activity", role: "tool", kind: "trace", content: sessionLine,
@@ -140,20 +253,21 @@ describe("AgentActivityCluster", () => {
           <AgentActivityCluster messages={messages} isTurnStreaming hasBodyBelow={false} />
         </ExecSessionCommandsContext.Provider>,
       );
-      openLiveActivity();
-      const rows = screen.getAllByTestId("activity-step").map((row) => row.textContent);
-      expect(rows).toEqual([
-        "Command still running npm test --token ••••",
-        "Read file README.md",
-        "Command failed (exit 7) npm test --token ••••",
-      ]);
+      openLiveActivity(/^Running command/);
+      const content = screen.getByTestId("agent-activity-content");
+      const rows = within(content).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(3);
+      expect(rows[0]).toHaveAttribute("data-trajectory-command", "");
+      expect(rows[0]).toHaveTextContent("$npm test --token ••••");
+      expect(rows[1]).toHaveTextContent("ReadREADME.md");
+      expect(rows[2]).toHaveAttribute("data-trajectory-command", "");
+      expect(rows[2]).toHaveTextContent("$npm test --token ••••exit 7");
       expect(container.innerHTML).not.toContain(id);
       expect(container.innerHTML).not.toContain("secret-value");
     }
 
     resetSubScenario();
 
-    // Structured session check followed by text-only activity
     {
       const legacy = 'read_file({"path":"later.txt"})';
       const message: UIMessage = {
@@ -165,15 +279,16 @@ describe("AgentActivityCluster", () => {
         }],
       };
       render(<AgentActivityCluster messages={[message]} isTurnStreaming hasBodyBelow={false} />);
-      openLiveActivity();
-      expect(screen.getAllByTestId("activity-step").map((row) => row.textContent)).toEqual([
-        "Command completed", "Reading file later.txt",
+      openLiveActivity(/^Reading/);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows.map((row) => row.textContent)).toEqual([
+        "$Done",
+        "Readinglater.txt",
       ]);
     }
 
     resetSubScenario();
 
-    // Text-only activity kept after repeated structured checks preceding it
     {
       const legacy = 'read_file({"path":"later.txt"})';
       const message: UIMessage = {
@@ -188,27 +303,29 @@ describe("AgentActivityCluster", () => {
         ],
       };
       render(<AgentActivityCluster messages={[message]} isTurnStreaming hasBodyBelow={false} />);
-      openLiveActivity();
-      expect(screen.getAllByTestId("activity-step").map((row) => row.textContent)).toEqual([
-        "Command still running", "Command completed", "Reading file later.txt",
+      openLiveActivity(/^Reading/);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows.map((row) => row.textContent)).toEqual([
+        "$Running",
+        "$Done",
+        "Readinglater.txt",
       ]);
     }
 
     resetSubScenario();
 
-    // Text-only session input does not claim success without an observation
     {
       const line = 'exec_session({"session_id":"012345abcdef","input":"private-stdin"})';
       const message: UIMessage = { id: "legacy-session", role: "tool", kind: "trace", content: line, traces: [line], createdAt: 1 };
       const { container } = render(<AgentActivityCluster messages={[message]} isTurnStreaming={false} hasBodyBelow={false} expanded />);
-      expect(container).toHaveTextContent("Command status unknown");
+      expect(container).toHaveTextContent("Unknown status");
       expect(container).not.toHaveTextContent("Sent input");
       expect(container).not.toHaveTextContent("private-stdin");
+      expect(container.innerHTML).not.toContain(id);
     }
 
     resetSubScenario();
 
-    // Generic session label until source command becomes available
     {
       const messages: UIMessage[] = [{
         id: "session-activity", role: "tool", kind: "trace", content: sessionLine, traces: [sessionLine], createdAt: 1,
@@ -220,10 +337,13 @@ describe("AgentActivityCluster", () => {
         </ExecSessionCommandsContext.Provider>
       );
       const { rerender, container } = render(view(new Map()));
-      expect(screen.getByText("Command completed")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Done");
       expect(container.innerHTML).not.toContain(id);
       rerender(view(new Map([[id, "bun test"]])));
-      expect(screen.getByText("Command completed bun test")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("$ bun test");
+      expect(container.innerHTML).not.toContain(id);
+      openLiveActivity(/^Running command/);
+      expect(within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line")).toHaveTextContent("$bun test");
       expect(container.innerHTML).not.toContain(id);
     }
   });
@@ -257,26 +377,28 @@ describe("AgentActivityCluster", () => {
       );
     };
     const { rerender, container } = render(view(10));
-    openLiveActivity();
-    expect(screen.getAllByTestId("activity-step")).toHaveLength(5);
-    expect(container).toHaveTextContent("Sent input test-a");
-    expect(container).toHaveTextContent("Could not check command test-b");
-    expect(container).toHaveTextContent("Command completed test-a");
+    openLiveActivity(/^Running command/);
+    const content = screen.getByTestId("agent-activity-content");
+    expect(within(content).getAllByTestId("activity-line")).toHaveLength(5);
+    expect(content).toHaveTextContent("Sent input$test-a");
+    expect(content).toHaveTextContent("$test-bCheck failed");
+    expect(content).toHaveTextContent("$test-a");
     expect(container).not.toHaveTextContent("private");
+    expect(container).not.toHaveTextContent("query failed");
     fireEvent.click(screen.getByRole("button", { name: "Show 9 earlier checks" }));
-    expect(screen.getAllByTestId("activity-step")).toHaveLength(14);
+    expect(within(content).getAllByTestId("activity-line")).toHaveLength(14);
     expect(screen.getByRole("button", { name: "Hide 9 earlier checks" })).toHaveAttribute("aria-expanded", "true");
     rerender(view(11));
-    expect(screen.getAllByTestId("activity-step")).toHaveLength(15);
+    expect(within(content).getAllByTestId("activity-line")).toHaveLength(15);
     fireEvent.click(screen.getByRole("button", { name: "Hide 10 earlier checks" }));
-    expect(screen.getAllByTestId("activity-step")).toHaveLength(5);
+    expect(within(content).getAllByTestId("activity-line")).toHaveLength(5);
     expect(screen.getByRole("button", { name: "Show 6 earlier checks" })).toBeInTheDocument();
   });
 
   it("honors the activity preference and manual overrides across streaming states", () => {
     for (const isTurnStreaming of [false, true]) {
       render(<AgentActivityCluster messages={activityMessages()} isTurnStreaming={isTurnStreaming} hasBodyBelow={false} />);
-      const disclosure = screen.getByRole("button", { name: /^(Working|Worked)/ });
+      const disclosure = screen.getByRole("button", { name: isTurnStreaming ? /^Running in parallel/ : /^Worked/ });
       expect(disclosure).toHaveAttribute("aria-expanded", "false");
       act(() => { writeLocalPreferences({ ...DEFAULT_LOCAL_PREFS, activityMode: "expanded" }); });
       expect(disclosure).toHaveAttribute("aria-expanded", "true");
@@ -293,7 +415,8 @@ describe("AgentActivityCluster", () => {
   it("updates existing activity when the language changes without altering raw values", async () => {
     const query = "release notes";
     const path = "src/app.tsx";
-    const cliLine = 'run_cli_app({"name":"blender","args":["--background","scene.blend"],"json":true})';
+    const cliArgs = { name: "blender", args: ["--background", "scene.blend"], json: true };
+    const cliLine = `run_cli_app(${JSON.stringify(cliArgs)})`;
     try {
       render(
         <AgentActivityCluster
@@ -310,12 +433,32 @@ describe("AgentActivityCluster", () => {
                 'mcp_browserbase_browser_navigate({"url":"https://example.com"})',
                 "edit_file()",
               ],
-              toolEvents: [{
-                phase: "start",
-                call_id: "localized-browserbase",
-                name: "mcp_browserbase_browser_navigate",
-                arguments: { url: "https://example.com" },
-              }],
+              toolEvents: [
+                {
+                  phase: "end",
+                  call_id: "localized-grep",
+                  name: "grep",
+                  arguments: { pattern: query },
+                },
+                {
+                  phase: "start",
+                  call_id: "localized-read",
+                  name: "read_file",
+                  arguments: { path },
+                },
+                {
+                  phase: "start",
+                  call_id: "localized-blender",
+                  name: "run_cli_app",
+                  arguments: cliArgs,
+                },
+                {
+                  phase: "start",
+                  call_id: "localized-browserbase",
+                  name: "mcp_browserbase_browser_navigate",
+                  arguments: { url: "https://example.com" },
+                },
+              ],
               fileEdits: [{
                 call_id: "localized-file-edit",
                 tool: "edit_file",
@@ -325,6 +468,7 @@ describe("AgentActivityCluster", () => {
                 deleted: 0,
                 approximate: false,
                 status: "done",
+                operation: "create",
               }],
               createdAt: 1,
             },
@@ -336,50 +480,50 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      openLiveActivity();
-      expect(screen.getByText(`Searched files “${query}”`)).toBeInTheDocument();
-      expect(screen.getByText(`Reading file ${path}`)).toBeInTheDocument();
-      expect(screen.getByLabelText("Using Blender, --json --background scene.blend")).toBeInTheDocument();
-      expect(screen.getByLabelText("Opening example.com, Browserbase")).toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
+      openLiveActivity(/^Running in parallel/);
+      const content = screen.getByTestId("agent-activity-content");
+      expect(content).toHaveTextContent(`Searched “${query}”`);
+      expect(content).toHaveTextContent(`Reading${path}`);
+      expect(content).toHaveTextContent("Running Blender --json --background scene.blend");
+      expect(content).toHaveTextContent("Opening example.com Browserbase");
+      expect(within(content).getByRole("img", { name: "Created" })).toHaveTextContent("A");
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent(path);
 
       await act(async () => setAppLanguage("zh-CN"));
 
-      expect(screen.getByText(`已搜索文件 “${query}”`)).toBeInTheDocument();
-      expect(screen.getByText(`正在读取文件 ${path}`)).toBeInTheDocument();
-      expect(screen.getByLabelText("正在使用 Blender, --json --background scene.blend")).toBeInTheDocument();
-      expect(screen.getByLabelText("正在打开 example.com, Browserbase")).toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "已编辑" })).toBeInTheDocument();
+      expect(content).toHaveTextContent(`搜索 “${query}”`);
+      expect(content).toHaveTextContent(`读取${path}`);
+      expect(content).toHaveTextContent("运行 Blender --json --background scene.blend");
+      expect(content).toHaveTextContent("打开 example.com Browserbase");
+      expect(within(content).getByRole("img", { name: "新建" })).toHaveTextContent("A");
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent(path);
 
       await act(async () => setAppLanguage("ja"));
 
-      expect(screen.getByText(`“${query}” ファイル検索完了`)).toBeInTheDocument();
-      expect(screen.getByText(`${path} ファイルを読み取り中`)).toBeInTheDocument();
-      expect(screen.getByLabelText("Blender を使用中, --json --background scene.blend")).toBeInTheDocument();
-      expect(screen.getByLabelText("example.com 開いています, Browserbase")).toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "編集" })).toBeInTheDocument();
-      expect(screen.getByTestId("activity-file-reference").closest('[data-testid="activity-step"]'))
-        .toHaveAttribute("aria-label", `${path} 編集`);
+      expect(content).toHaveTextContent(`検索済み “${query}”`);
+      expect(content).toHaveTextContent(`読み込み中${path}`);
+      expect(content).toHaveTextContent("Blender を実行中 --json --background scene.blend");
+      expect(content).toHaveTextContent("アクセス中 example.com Browserbase");
+      expect(within(content).getByRole("img", { name: "作成済み" })).toHaveTextContent("A");
+      expect(screen.getByTestId("activity-file-reference")).toHaveTextContent(path);
     } finally {
       await act(async () => setAppLanguage("en"));
     }
   });
 
-  it("shows localized model retry progress in the activity header", async () => {
+  it("shows localized punctuation-free model retry progress in the activity header", async () => {
     const cases = [
       {
         locale: "en" as const,
-        waiting: "Connection failed. Retrying in 5s",
-        retrying: "Connection failed. Retrying",
-        exhausted: "Connection failed. Ending turn",
+        waiting: "Connection failed Retry in 5s",
+        retrying: "Connection failed Retrying",
+        exhausted: "Connection failed Ending turn",
       },
       {
         locale: "zh-CN" as const,
-        waiting: "连接失败，5 秒后重试",
-        retrying: "连接失败，正在重试",
-        exhausted: "连接失败，正在结束本轮",
+        waiting: "连接失败 5s 后重试",
+        retrying: "连接失败 重试中",
+        exhausted: "连接失败 本轮已中止",
       },
     ];
 
@@ -478,35 +622,30 @@ describe("AgentActivityCluster", () => {
       />,
     );
 
-    openLiveActivity();
-    const block = screen.getByTestId("activity-model-message");
-    await waitFor(() => expect(block.querySelector("strong")).not.toBeNull());
-    expect(block.querySelector("strong")).toHaveTextContent("partial answer");
-    expect(screen.queryByTestId("activity-step")).not.toBeInTheDocument();
+    openLiveActivity(/^Working/);
+    const content = screen.getByTestId("agent-activity-content");
+    await waitFor(() => expect(content.querySelector("strong")).not.toBeNull());
+    expect(content.querySelector("strong")).toHaveTextContent("partial answer");
+    expect(screen.queryByTestId("activity-line")).not.toBeInTheDocument();
   });
 
-  it("uses one activity layout without nested scrolling and keeps default actions on one structural line", () => {
+  it("uses the Git-history trajectory layout, expandable thought rows, and inline multi-file chips with +N overflow", async () => {
     for (const isTurnStreaming of [false, true]) {
       const onExpandedChange = vi.fn();
       const props = {
         messages: activityMessages(),
         isTurnStreaming,
         hasBodyBelow: false,
-        ...(isTurnStreaming ? {} : { expanded: true, hideHeader: true }),
+        ...(isTurnStreaming ? {} : { expanded: true }),
         onExpandedChange,
       };
       const view = render(<AgentActivityCluster {...props} />);
-      const header = screen.getByRole("button", { name: /^(Working|Worked)/ });
+      const header = getActivityDisclosure();
       if (isTurnStreaming) fireEvent.click(header);
       const content = screen.getByTestId("agent-activity-content");
 
-      expect(header).toHaveClass("h-7", "gap-1.5", "px-1.5");
-      expect(header.querySelector("svg")).toHaveAttribute("data-icon", "activity");
+      expect(header.querySelector("svg")).toHaveAttribute("data-icon", "trajectory-mini-graph");
       expect(header).toHaveAttribute("aria-expanded", "true");
-      expect(view.container.querySelector("[data-contextual-activity-guide]")).toBeInTheDocument();
-      expect(content).toHaveClass("ps-6");
-      expect(content).not.toHaveClass("max-h-[180px]");
-      expect(content).not.toHaveClass("overflow-y-auto");
 
       view.rerender(<AgentActivityCluster {...props} messages={activityMessages(" updated", {
         id: "next-tool", role: "tool", kind: "trace", content: "open_browser()", createdAt: 3,
@@ -522,6 +661,9 @@ describe("AgentActivityCluster", () => {
       resetSubScenario();
     }
 
+    await act(async () => {
+      await preloadMarkdownText();
+    });
     render(
       <AgentActivityCluster
         messages={[
@@ -556,21 +698,74 @@ describe("AgentActivityCluster", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-    const steps = screen.getAllByTestId("activity-step");
-    expect(steps.length).toBeGreaterThanOrEqual(3);
-    for (const step of steps) {
-      expect(step).toHaveClass("grid-cols-[1.125rem_minmax(0,1fr)]");
-      const line = step.children[1]?.firstElementChild;
-      expect(line).toHaveClass("overflow-hidden");
-      expect(line).toHaveClass("whitespace-nowrap");
-      expect(step.querySelector("br")).not.toBeInTheDocument();
-    }
-    expect(document.querySelector("details")).not.toBeInTheDocument();
-    expect(document.querySelector("ul, li, section")).not.toBeInTheDocument();
+    const thoughtRow = screen.getByTestId("trajectory-reasoning-row");
+    expect(thoughtRow).toHaveAttribute("aria-expanded", "false");
+    expect(thoughtRow).toHaveTextContent("Planning the next step without a nested title");
+    expect(screen.getByTestId("trajectory-thought-toggle")).toBeInTheDocument();
+    expect(screen.queryByTestId("trajectory-thought-drawer")).not.toBeInTheDocument();
+
+    fireEvent.click(thoughtRow);
+    expect(thoughtRow).toHaveAttribute("aria-expanded", "true");
+    expect(thoughtRow).not.toHaveTextContent(/^Thinking/);
+    const thoughtDrawer = screen.getByTestId("trajectory-thought-drawer");
+    await waitFor(() => expect(thoughtDrawer.querySelector("strong")).not.toBeNull());
+    expect(thoughtDrawer.querySelector("strong")).toHaveTextContent("Planning");
+
+    fireEvent.click(thoughtRow);
+    expect(thoughtRow).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("trajectory-thought-drawer")).not.toBeInTheDocument();
+
+    const lines = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toHaveTextContent("Searched “needle”");
+    expect(lines[1]).toHaveTextContent("Readexample.com/docs");
+
+    resetSubScenario();
+
+    const onOpenFilePreview = vi.fn();
+    const readPaths = [
+      "src/components/alpha-handler.ts",
+      "src/components/bravo-handler.ts",
+      "src/components/charlie-handler.ts",
+      "src/components/delta-handler.ts",
+      "src/components/echo-handler.ts",
+      "src/components/foxtrot-handler.ts",
+      "src/components/golf-handler.ts",
+      "src/components/hotel-handler.ts",
+    ];
+    render(
+      <AgentActivityCluster
+        messages={[{
+          id: "multi-read",
+          role: "tool",
+          kind: "trace",
+          content: `read_file(${JSON.stringify({ path: readPaths.at(-1) })})`,
+          traces: readPaths.map((path) => `read_file(${JSON.stringify({ path })})`),
+          createdAt: 1,
+        }]}
+        isTurnStreaming={false}
+        hasBodyBelow={false}
+        onOpenFilePreview={onOpenFilePreview}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
+
+    expect(screen.getByRole("button", { name: "alpha-handler.ts" })).toBeInTheDocument();
+    const overflow = screen.getByTestId("trajectory-multifile-overflow");
+    expect(overflow).toHaveTextContent(/^\+\d+$/);
+    expect(screen.queryByTestId("trajectory-multifile-popover")).not.toBeInTheDocument();
+
+    fireEvent.click(overflow);
+    const popover = screen.getByTestId("trajectory-multifile-popover");
+    expect(popover).toHaveTextContent("8 files read");
+    expect(popover).toHaveTextContent("hotel-handler.ts");
+
+    fireEvent.click(within(popover).getByText("hotel-handler.ts").closest("button")!);
+    expect(onOpenFilePreview).toHaveBeenCalledWith("src/components/hotel-handler.ts");
+    expect(screen.queryByTestId("trajectory-multifile-popover")).not.toBeInTheDocument();
   });
 
-  it("renders flat live reasoning, animates completion check, and keeps untouched details folded", async () => {
-    // Live reasoning marker turns into an animated check when thinking completes
+  it("renders flat live reasoning, transitions completion state, and keeps untouched details folded", () => {
     {
       const liveReasoning: UIMessage = {
         id: "r-check",
@@ -581,12 +776,14 @@ describe("AgentActivityCluster", () => {
         isStreaming: true,
         createdAt: 1,
       };
-      const { rerender } = render(
+      const { container, rerender } = render(
         <AgentActivityCluster messages={[liveReasoning]} isTurnStreaming hasBodyBelow />,
       );
 
-      openLiveActivity();
-      expect(screen.getByTestId("activity-reasoning-marker")).toHaveAttribute("data-state", "thinking");
+      expect(container.querySelector(".activity-shell")).toHaveAttribute("data-state", "thinking");
+      openLiveActivity(/^Thinking/);
+      const row = screen.getByTestId("trajectory-reasoning-row");
+      expect(within(row).getByText("checking a source")).toHaveAttribute("data-sheen-text", "checking a source");
 
       rerender(
         <AgentActivityCluster
@@ -596,15 +793,13 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      const marker = screen.getByTestId("activity-reasoning-marker");
-      expect(marker).toHaveAttribute("data-state", "done");
-      expect(marker.querySelector("svg")).toBeInTheDocument();
-      await waitFor(() => expect(marker).toHaveClass("animate-in"));
+      expect(container.querySelector(".activity-shell")).toHaveAttribute("data-state", "done");
+      expect(within(row).getByText("checking a source")).not.toHaveAttribute("data-sheen-text");
+      expect(getActivityDisclosure()).toHaveAttribute("aria-label", expect.stringMatching(/^Worked/));
     }
 
     resetSubScenario();
 
-    // Untouched live details stay folded when work completes
     {
       const liveReasoning: UIMessage = {
         id: "r-collapse",
@@ -618,7 +813,7 @@ describe("AgentActivityCluster", () => {
       const { rerender } = render(
         <AgentActivityCluster messages={[liveReasoning]} isTurnStreaming hasBodyBelow />,
       );
-      expect(screen.getByRole("button", { name: /^Working for / })).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getByRole("button", { name: /^Thinking/ })).toHaveAttribute("aria-expanded", "false");
       expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("checking files");
 
       rerender(
@@ -635,35 +830,9 @@ describe("AgentActivityCluster", () => {
       fireEvent.click(disclosure);
       expect(screen.getByTestId("agent-activity-content")).toHaveTextContent("checking files");
     }
-
-    resetSubScenario();
-
-    // Reasoning renders as a single flat activity row
-    {
-      render(
-        <AgentActivityCluster
-          messages={[{
-            id: "r-flat",
-            role: "assistant",
-            content: "",
-            reasoning: "**Planning** a focused search\nfor official sources",
-            reasoningStreaming: true,
-            isStreaming: true,
-            createdAt: 1,
-          }]}
-          isTurnStreaming
-          hasBodyBelow={false}
-        />,
-      );
-
-      expect(screen.getByText("Planning a focused search for official sources")).toBeInTheDocument();
-      expect(screen.queryByText("Thinking…")).not.toBeInTheDocument();
-      expect(screen.queryByText("Thinking")).not.toBeInTheDocument();
-    }
   });
 
-  it("formats activity header timing, completed history labels, and working sheen animation", () => {
-    // Persisted turn latency for completed history
+  it("formats activity header timing, completed history labels, dynamic live headers, and working sheen animation", () => {
     {
       render(
         <AgentActivityCluster
@@ -679,28 +848,11 @@ describe("AgentActivityCluster", () => {
           turnLatencyMs={12_400}
         />,
       );
-      expect(screen.getByText("Worked for 12s")).toBeInTheDocument();
+      expect(screen.getByText("Worked 12s")).toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Mixed tool activity labeled as work instead of thought
-    {
-      render(
-        <AgentActivityCluster
-          messages={activityMessages()}
-          isTurnStreaming={false}
-          hasBodyBelow
-          turnLatencyMs={12_400}
-        />,
-      );
-      expect(screen.getByText("Worked for 12s")).toBeInTheDocument();
-      expect(screen.queryByText("Thought for 12s")).not.toBeInTheDocument();
-    }
-
-    resetSubScenario();
-
-    // Omits duration when completed history has no reliable timing
     {
       render(
         <AgentActivityCluster
@@ -716,12 +868,11 @@ describe("AgentActivityCluster", () => {
         />,
       );
       expect(screen.getByText("Worked")).toBeInTheDocument();
-      expect(screen.queryByText("Worked for 0s")).not.toBeInTheDocument();
+      expect(screen.queryByText("Worked 0s")).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Keeps working header animated while waiting after a tool completes
     {
       const args = { path: "skills/weather/SKILL.md" };
       const line = `read_file(${JSON.stringify(args)})`;
@@ -743,24 +894,23 @@ describe("AgentActivityCluster", () => {
       const view = render(
         <AgentActivityCluster messages={messages} isTurnStreaming hasBodyBelow={false} />,
       );
-      openLiveActivity();
-      const header = screen.getByText(/^Working for /);
-      expect(header).toHaveAttribute("data-sheen-text", header.textContent);
-      const tool = screen.getByText("Read file skills/weather/SKILL.md");
-      expect(tool).toHaveClass("text-muted-foreground");
-      expect(tool).not.toHaveAttribute("data-sheen-text");
+      openLiveActivity(/^Reading/);
+      const header = within(getActivityDisclosure()).getByText(/^Reading/);
+      expect(header).toHaveAttribute("data-sheen-text", "Reading");
+      const content = screen.getByTestId("agent-activity-content");
+      const readLabel = within(content).getByText("Read");
+      expect(readLabel).not.toHaveAttribute("data-sheen-text");
+      expect(content).toHaveTextContent("skills/weather/SKILL.md");
 
       view.rerender(
         <AgentActivityCluster messages={messages} isTurnStreaming={false} hasBodyBelow={false} />,
       );
-      expect(screen.getByText(/^Worked/)).toBe(header);
-      expect(header).toHaveClass("text-muted-foreground");
+      expect(within(getActivityDisclosure()).getByText(/^Worked/)).toBe(header);
       expect(header).not.toHaveAttribute("data-sheen-text");
     }
   });
 
-  it("renders file edit rows, preserves turn order, omits zero counters, and handles file-only and multi-file patches", () => {
-    // One-line activity row with reduced motion and diff counters
+  it("renders inline file edit rows, preserves turn order, omits zero counters, and handles file-only and multi-file patches", () => {
     const restoreMotion = installReducedMotion();
     try {
       render(
@@ -790,15 +940,14 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      expect(screen.queryByText("Edited files")).not.toBeInTheDocument();
       const fileRef = screen.getByTestId("activity-file-reference");
       expect(fileRef).toHaveTextContent("src/app.tsx");
-      expect(fileRef).toHaveAttribute("aria-label", "/Users/renxubin/project/src/app.tsx");
+      expect(fileRef).not.toHaveAttribute("title");
+      expect(fileRef).toHaveAttribute("data-hover-hint-trigger", "");
       expect(screen.queryByTestId("file-edit-diff")).not.toBeInTheDocument();
       for (const diffPair of screen.getAllByTestId("activity-diff-pair")) {
         expect(diffPair).toHaveClass("items-baseline");
         expect(diffPair).toHaveClass("leading-[inherit]");
-        expect(diffPair.className).not.toContain("translate-y");
       }
       expect(screen.getByText("+12")).toBeInTheDocument();
       expect(screen.getByText("-3")).toBeInTheDocument();
@@ -807,7 +956,6 @@ describe("AgentActivityCluster", () => {
       resetSubScenario();
     }
 
-    // Completed file edit stays at its original position in the turn
     {
       const before: UIMessage = {
         id: "model-before-edit",
@@ -858,8 +1006,9 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      openLiveActivity();
-      assertBetween(screen.getByRole("img", { name: "Editing" }));
+      openLiveActivity(/^Editing/);
+      assertBetween(screen.getByTestId("activity-file-reference"));
+      expect(within(screen.getByTestId("agent-activity-content")).getByText("Editing")).toBeInTheDocument();
 
       rerender(
         <AgentActivityCluster
@@ -869,13 +1018,17 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      assertBetween(screen.getByRole("img", { name: "Edited" }));
+      assertBetween(screen.getByTestId("activity-file-reference"));
+      expect(screen.getByText("+2")).toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // File-only edits render without a redundant disclosure
     {
+      localStorage.setItem(
+        LOCAL_PREFS_STORAGE_KEY,
+        JSON.stringify({ fileEditDisplayMode: "diff" }),
+      );
       render(
         <AgentActivityCluster
           messages={[{
@@ -902,12 +1055,8 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.queryByRole("button", { name: /edited app\.tsx/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Worked/ })).not.toBeInTheDocument();
       expect(screen.queryByTestId("agent-activity-content")).not.toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
-      const marker = screen.getByRole("img", { name: "Edited" });
-      expect(marker.querySelector("svg")).toHaveAttribute("data-icon", "file-code");
-      expect(marker.closest('[data-testid="activity-step"]')?.querySelectorAll("svg")).toHaveLength(1);
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("src/app.tsx");
       expect(screen.getByText("+12")).toBeInTheDocument();
       expect(screen.getByText("-3")).toBeInTheDocument();
@@ -915,7 +1064,6 @@ describe("AgentActivityCluster", () => {
 
     resetSubScenario();
 
-    // Renders every file from one apply_patch call
     {
       render(
         <AgentActivityCluster
@@ -954,6 +1102,7 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
+      fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
       const fileRefs = screen.getAllByTestId("activity-file-reference");
       expect(fileRefs).toHaveLength(2);
       expect(fileRefs[0]).toHaveTextContent("USER.md");
@@ -962,7 +1111,6 @@ describe("AgentActivityCluster", () => {
 
     resetSubScenario();
 
-    // Omits zero diff counters for completed edits
     {
       render(
         <AgentActivityCluster
@@ -990,7 +1138,7 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
+      expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("src/app.tsx");
       expect(screen.queryByText("+0")).not.toBeInTheDocument();
       expect(screen.queryByText("-0")).not.toBeInTheDocument();
     }
@@ -1020,10 +1168,8 @@ describe("AgentActivityCluster", () => {
             hasBodyBelow={false}
           />,
         );
-        expect(screen.getByRole("img", { name: "Created" }).querySelector("svg"))
-          .toHaveAttribute("data-icon", "file-text");
-        expect(screen.getByLabelText("Created tmp.txt")).toBeInTheDocument();
-        expect(screen.queryByRole("img", { name: "Edited" })).not.toBeInTheDocument();
+        expect(screen.getByRole("img", { name: "Created" })).toHaveTextContent("A");
+        if (hasDiff) expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent(/^\+1$/);
         expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("tmp.txt");
         expect(!!screen.queryByTestId("file-edit-diff")).toBe(hasDiff);
       } finally {
@@ -1058,12 +1204,12 @@ describe("AgentActivityCluster", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-    expect(screen.getByRole("img", { name: "Deleted" }).querySelector("svg"))
-      .toHaveAttribute("data-icon", "file-code");
-    expect(screen.queryByRole("img", { name: "Edited" })).not.toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Deleted" })).toHaveTextContent("D");
+    expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("angry-birds.html");
+    expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent(/^-590$/);
   });
 
-  it("keeps diff and collapsed_diff edits outside reasoning folds and responds to preference changes", () => {
+  it("pins diff and collapsed_diff file commits below when collapsed, shows them inline when expanded, and responds to preference changes", () => {
     for (const fileEditDisplayMode of ["diff", "collapsed_diff"] as const) {
       localStorage.setItem(
         LOCAL_PREFS_STORAGE_KEY,
@@ -1091,39 +1237,53 @@ describe("AgentActivityCluster", () => {
         <AgentActivityCluster messages={messages} isTurnStreaming hasBodyBelow={false} />,
       );
       try {
+        const visibleDiffs = () => screen.getAllByTestId("file-edit-diff").filter(
+          (node) => !node.closest('[aria-hidden="true"], [inert]'),
+        );
+        const visibleFileRefs = () => screen.getAllByTestId("activity-file-reference").filter(
+          (node) => !node.closest('[aria-hidden="true"], [inert]'),
+        );
+        const visibleDiffToggles = () => screen.getAllByTestId("file-edit-diff-toggle")
+          .map((icon) => icon.closest<HTMLElement>('button, [role="button"]'))
+          .filter((row): row is HTMLElement => row !== null && !row.closest('[aria-hidden="true"], [inert]'));
         if (fileEditDisplayMode === "collapsed_diff") {
-          fireEvent.click(screen.getByTestId("file-edit-diff-toggle"));
+          expect(screen.queryByTestId("file-edit-diff")).not.toBeInTheDocument();
+          fireEvent.click(visibleDiffToggles()[0]);
         }
-        const assertIndependentDiff = () => {
-          const diff = screen.getByTestId("file-edit-diff");
-          expect(diff).toBeVisible();
-          expect(diff.closest('[aria-hidden="true"], [inert], [data-testid="agent-activity-content"]'))
-            .toBeNull();
-          expect(screen.getAllByTestId("activity-file-reference")).toHaveLength(1);
+        const assertPinnedDiff = () => {
+          const diffs = visibleDiffs();
+          expect(diffs).toHaveLength(1);
+          expect(diffs[0]).toBeVisible();
+          expect(diffs[0].closest('[data-testid="agent-activity-content"]')).toBeNull();
+          expect(visibleFileRefs()).toHaveLength(1);
+          expect(screen.getByRole("img", { name: "Edited" })).toHaveTextContent("M");
         };
-        const assertExpandedOrder = () => {
-          for (const toggle of document.querySelectorAll<HTMLButtonElement>(
-            '[data-thread-disclosure][aria-expanded="false"]',
-          )) {
-            fireEvent.click(toggle);
-          }
-          const diff = screen.getByTestId("file-edit-diff");
-          expect(screen.getByText("Before edit")).toBeVisible();
-          expect(screen.getByText("After edit")).toBeVisible();
-          expect(screen.getByText("Before edit").compareDocumentPosition(diff)
-            & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-          expect(diff.compareDocumentPosition(screen.getByText("After edit"))
-            & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-          assertIndependentDiff();
-        };
-        assertIndependentDiff();
-        assertExpandedOrder();
-        for (const toggle of document.querySelectorAll<HTMLButtonElement>("[data-thread-disclosure]")) {
-          fireEvent.click(toggle);
-          assertIndependentDiff();
+        assertPinnedDiff();
+
+        fireEvent.click(getActivityDisclosure());
+        if (fileEditDisplayMode === "collapsed_diff") {
+          fireEvent.click(visibleDiffToggles()[0]);
         }
+        const inlineDiff = screen.getByTestId("file-edit-diff");
+        expect(inlineDiff.closest('[data-testid="agent-activity-content"]')).not.toBeNull();
+        expect(screen.getAllByTestId("activity-file-reference")).toHaveLength(1);
+        expect(screen.getByRole("img", { name: "Edited" })).toHaveTextContent("M");
+        expect(screen.getByText("Before edit")).toBeVisible();
+        expect(screen.getByText("After edit")).toBeVisible();
+        expect(screen.getByText("Before edit").compareDocumentPosition(inlineDiff)
+          & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(inlineDiff.compareDocumentPosition(screen.getByText("After edit"))
+          & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+        fireEvent.click(getActivityDisclosure());
+        if (fileEditDisplayMode === "collapsed_diff") {
+          fireEvent.click(visibleDiffToggles()[0]);
+        }
+        assertPinnedDiff();
+
         rerender(<AgentActivityCluster messages={messages} isTurnStreaming={false} hasBodyBelow />);
-        assertIndependentDiff();
+        assertPinnedDiff();
+
         rerender(
           <AgentActivityCluster
             messages={messages.slice(0, 2)}
@@ -1132,21 +1292,19 @@ describe("AgentActivityCluster", () => {
             retryStatus={{ state: "waiting", attempt: 1, max_attempts: 4, error_kind: "connection" }}
           />,
         );
-        expect(screen.getByRole("status", { name: "Connection failed. Retrying" }))
-          .toBeVisible();
+        expect(screen.getByRole("button", { name: "Connection failed Retrying" })).toBeVisible();
         unmount();
+
         render(<AgentActivityCluster messages={messages} isTurnStreaming={false} hasBodyBelow />);
         if (fileEditDisplayMode === "collapsed_diff") {
-          fireEvent.click(screen.getByTestId("file-edit-diff-toggle"));
+          fireEvent.click(visibleDiffToggles()[0]);
         }
-        assertIndependentDiff();
-        assertExpandedOrder();
+        assertPinnedDiff();
       } finally {
         resetSubScenario();
       }
     }
 
-    // Responds to preference changes between diff and summary
     localStorage.setItem(
       LOCAL_PREFS_STORAGE_KEY,
       JSON.stringify({ fileEditDisplayMode: "diff" }),
@@ -1188,7 +1346,6 @@ describe("AgentActivityCluster", () => {
       expect(screen.getByTestId("file-edit-diff")).toBeInTheDocument();
       expect(screen.getByText("return <Old />;")).toBeInTheDocument();
       expect(screen.getByText("return <New />;")).toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("src/app.tsx");
       expect(screen.getAllByTestId("activity-diff-pair")).toHaveLength(1);
 
@@ -1196,7 +1353,7 @@ describe("AgentActivityCluster", () => {
         writeLocalPreferences({ ...DEFAULT_LOCAL_PREFS, fileEditDisplayMode: "summary" });
       });
       expect(screen.queryByTestId("file-edit-diff")).not.toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Worked/ })).toBeInTheDocument();
 
       act(() => {
         writeLocalPreferences({ ...DEFAULT_LOCAL_PREFS, fileEditDisplayMode: "diff" });
@@ -1205,64 +1362,9 @@ describe("AgentActivityCluster", () => {
     } finally {
       resetSubScenario();
     }
-
-    // Collapsed file edit diffs do not mount until opened
-    localStorage.setItem(
-      LOCAL_PREFS_STORAGE_KEY,
-      JSON.stringify({ fileEditDisplayMode: "collapsed_diff" }),
-    );
-    try {
-      render(
-        <AgentActivityCluster
-          messages={[{
-            id: "t-collapsed-diff",
-            role: "tool",
-            kind: "trace",
-            content: "edit_file()",
-            traces: ["edit_file()"],
-            fileEdits: [{
-              call_id: "call-collapsed-edit",
-              tool: "edit_file",
-              path: "src/app.tsx",
-              phase: "end",
-              added: 1,
-              deleted: 1,
-              approximate: false,
-              status: "done",
-              diff: unifiedFileDiff([
-                "--- src/app.tsx",
-                "+++ src/app.tsx",
-                "@@ -10,2 +10,2 @@",
-                " function App() {",
-                "-  return <Old />;",
-                "+  return <New />;",
-              ]),
-            }],
-            createdAt: 3,
-          }]}
-          isTurnStreaming={false}
-          hasBodyBelow={false}
-        />,
-      );
-
-      const toggle = screen.getByTestId("file-edit-diff-toggle");
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
-      expect(toggle).toHaveAccessibleName("View changes src/app.tsx");
-      expect(screen.queryByTestId("file-edit-diff")).not.toBeInTheDocument();
-      expect(screen.queryByText("return <New />;")).not.toBeInTheDocument();
-
-      fireEvent.click(toggle);
-
-      expect(toggle).toHaveAttribute("aria-expanded", "true");
-      expect(screen.getByTestId("file-edit-diff")).toBeInTheDocument();
-      expect(screen.getByText("return <New />;")).toBeInTheDocument();
-    } finally {
-      resetSubScenario();
-    }
   });
 
   it("renders hunk gaps, lazy long diffs with animated close release, and truncated diff file preview", async () => {
-    // Folded separators between separated file edit hunks
     localStorage.setItem(
       LOCAL_PREFS_STORAGE_KEY,
       JSON.stringify({ fileEditDisplayMode: "diff" }),
@@ -1317,7 +1419,6 @@ describe("AgentActivityCluster", () => {
       resetSubScenario();
     }
 
-    // Long file edit diffs stay lazy, expand/collapse extra lines, and release after close animation
     localStorage.setItem(
       LOCAL_PREFS_STORAGE_KEY,
       JSON.stringify({ fileEditDisplayMode: "diff" }),
@@ -1355,15 +1456,14 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      const toggle = screen.getByTestId("file-edit-diff-toggle");
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
-      expect(toggle).toHaveAccessibleName("Expand changes src/long.ts");
+      const toggleRow = screen.getByTestId("file-edit-diff-toggle").closest('button, [role="button"]')!;
+      expect(toggleRow).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByTestId("file-edit-diff")).not.toBeInTheDocument();
       expect(screen.queryByText("line-1")).not.toBeInTheDocument();
 
-      fireEvent.click(toggle);
+      fireEvent.click(toggleRow);
 
-      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(toggleRow).toHaveAttribute("aria-expanded", "true");
       expect(screen.getByText("line-160")).toBeInTheDocument();
       expect(screen.queryByText("line-161")).not.toBeInTheDocument();
       expect(screen.getByTestId("file-edit-diff-expand-lines")).toHaveTextContent(
@@ -1384,25 +1484,24 @@ describe("AgentActivityCluster", () => {
         "Show 5 more lines",
       );
 
-      const content = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+      const content = document.getElementById(toggleRow.getAttribute("aria-controls")!)!;
       let finish!: () => void;
       const finished = new Promise<void>((resolve) => { finish = resolve; });
       Object.defineProperty(content, "getAnimations", { value: () => [{ finished }] });
-      fireEvent.click(toggle);
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(toggleRow);
+      expect(toggleRow).toHaveAttribute("aria-expanded", "false");
       expect(content).toHaveAttribute("data-state", "closed");
       expect(content).toHaveAttribute("inert");
       expect(screen.getByTestId("file-edit-diff")).toBeInTheDocument();
       await act(async () => { finish(); });
       expect(screen.queryByTestId("file-edit-diff")).not.toBeInTheDocument();
-      fireEvent.click(toggle);
+      fireEvent.click(toggleRow);
       expect(screen.getByText("line-160")).toBeInTheDocument();
       expect(screen.queryByText("line-161")).not.toBeInTheDocument();
     } finally {
       resetSubScenario();
     }
 
-    // Truncated diff payload offers the file preview entry point
     localStorage.setItem(
       LOCAL_PREFS_STORAGE_KEY,
       JSON.stringify({ fileEditDisplayMode: "diff" }),
@@ -1442,12 +1541,11 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      const toggle = screen.getByTestId("file-edit-diff-toggle");
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
-      expect(toggle).toHaveAccessibleName("Expand changes /repo/src/app.tsx");
+      const toggleRow = screen.getByTestId("file-edit-diff-toggle").closest('button, [role="button"]')!;
+      expect(toggleRow).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByTestId("file-edit-diff-truncated")).not.toBeInTheDocument();
 
-      fireEvent.click(toggle);
+      fireEvent.click(toggleRow);
 
       expect(screen.getByTestId("file-edit-diff-truncated")).toHaveTextContent("Diff truncated");
       fireEvent.click(screen.getByTestId("file-edit-diff-open-file"));
@@ -1459,7 +1557,6 @@ describe("AgentActivityCluster", () => {
   });
 
   it("handles pending, failed, and repeated file edits with net turn diffs", () => {
-    // Drops stale pathless pending edits after the turn completes
     {
       render(
         <AgentActivityCluster
@@ -1487,14 +1584,11 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.queryByRole("button", { name: /preparing edit/i })).not.toBeInTheDocument();
       expect(screen.queryByText("+98")).not.toBeInTheDocument();
-      expect(screen.queryByText("0 tool calls")).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Renders pending file edit placeholders before the path is known while streaming
     {
       render(
         <AgentActivityCluster
@@ -1522,12 +1616,13 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.getByText("Preparing file edit")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Preparing file edit");
+      openLiveActivity();
+      expect(screen.getByTestId("agent-activity-content")).toHaveTextContent("Preparing file edit");
     }
 
     resetSubScenario();
 
-    // Failed apply_patch shows failure state without raw error or title
     {
       render(
         <AgentActivityCluster
@@ -1556,15 +1651,16 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      const row = screen.getByRole("img", { name: "Could not edit" }).closest('[data-testid="activity-step"]');
+      const badge = screen.getByText("Edit failed");
+      const row = badge.closest("[data-trajectory-anchor]");
       expect(row).toBeInTheDocument();
       expect(row).not.toHaveAttribute("title");
+      expect(screen.queryByText(/old_text not found/)).not.toBeInTheDocument();
       expect(screen.queryByText("Target text was not found in angry-birds.html.")).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Permission error on failed write_file hides raw errno and title
     {
       render(
         <AgentActivityCluster
@@ -1593,7 +1689,8 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      const row = screen.getByRole("img", { name: "Could not edit" }).closest('[data-testid="activity-step"]');
+      const badge = screen.getByText("Edit failed");
+      const row = badge.closest("[data-trajectory-anchor]");
       expect(row).toBeInTheDocument();
       expect(row).not.toHaveAttribute("title");
       expect(screen.queryByText("No permission to change this location.")).not.toBeInTheDocument();
@@ -1602,7 +1699,6 @@ describe("AgentActivityCluster", () => {
 
     resetSubScenario();
 
-    // Shows the net patch for repeated edits including a failed attempt
     localStorage.setItem(
       LOCAL_PREFS_STORAGE_KEY,
       JSON.stringify({ fileEditDisplayMode: "diff" }),
@@ -1681,12 +1777,10 @@ describe("AgentActivityCluster", () => {
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("minecraft-fps/index.html");
       expect(screen.getByTestId("file-edit-diff")).toHaveTextContent("const fps = 60;");
       expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent("+2-1");
-      expect(screen.queryByRole("button", { name: /View details/i })).not.toBeInTheDocument();
     } finally {
       resetSubScenario();
     }
 
-    // Keeps the latest failed attempt visible after an earlier edit succeeded
     {
       render(
         <AgentActivityCluster
@@ -1728,15 +1822,15 @@ describe("AgentActivityCluster", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("src/app.tsx");
-      expect(screen.getByRole("img", { name: "Could not edit" })).toBeInTheDocument();
-      expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent("+1-0");
+      expect(screen.getByText("Edit failed")).toBeInTheDocument();
+      expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent(/^\+1$/);
     }
   });
 
-  it("renders CLI app runs, chronological order, retries, and rejected failures", () => {
-    // Dedicated CLI activity row with logo
+  it("renders CLI app runs with brand logos, clean labels, chronological order, retries, and rejected failures", () => {
     {
-      const line = 'run_cli_app({"name":"blender","args":["--background","scene.blend"],"json":true})';
+      const args = { name: "blender", args: ["--background", "scene.blend"], json: true };
+      const line = `run_cli_app(${JSON.stringify(args)})`;
       render(
         <AgentActivityCluster
           messages={[{
@@ -1745,6 +1839,12 @@ describe("AgentActivityCluster", () => {
             kind: "trace",
             content: line,
             traces: [line],
+            toolEvents: [{
+              phase: "start",
+              call_id: "call-blender-live",
+              name: "run_cli_app",
+              arguments: args,
+            }],
             createdAt: 1,
           }]}
           isTurnStreaming
@@ -1753,14 +1853,21 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.getByLabelText("Using Blender, --json --background scene.blend")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Running Blender/ })).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent(
+        "Running Blender --json --background scene.blend",
+      );
       expect(screen.getByTestId("activity-cli-logo-blender")).toBeInTheDocument();
       expect(screen.queryByText(/run_cli_app/)).not.toBeInTheDocument();
+
+      openLiveActivity(/^Running Blender/);
+      const content = screen.getByTestId("agent-activity-content");
+      expect(within(content).getByTestId("activity-cli-logo-blender")).toBeInTheDocument();
+      expect(content).toHaveTextContent("Running Blender --json --background scene.blend");
     }
 
     resetSubScenario();
 
-    // Successful CLI retry without hiding the failed attempt
     {
       const call = { name: "run_cli_app", arguments: { name: "github", args: ["status"] } };
       const read = { name: "read_file", arguments: { path: "README.md" } };
@@ -1776,16 +1883,18 @@ describe("AgentActivityCluster", () => {
       };
       render(<AgentActivityCluster messages={[message]} isTurnStreaming hasBodyBelow={false} />);
 
-      expect(screen.getByTestId("activity-line")).toHaveAttribute("aria-label", "Used GitHub, status");
-      openLiveActivity();
-      expect(screen.getAllByTestId("activity-line").map((row) => row.getAttribute("aria-label") ?? row.textContent)).toEqual([
-        "Could not use GitHub, status", "Read file README.md", "Used GitHub, status",
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("GitHub status");
+      openLiveActivity(/^Running GitHub/i);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows.map((row) => row.textContent)).toEqual([
+        "GitHub failed status",
+        "ReadREADME.md",
+        "GitHub status",
       ]);
     }
 
     resetSubScenario();
 
-    // Chronological trace order between web_search and web_fetch
     {
       const cliArgs = { name: "blender", args: ["project", "new"], json: true };
       const cliLine = `run_cli_app(${JSON.stringify(cliArgs)})`;
@@ -1829,21 +1938,18 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      openLiveActivity();
-      const searchRow = screen.getByLabelText("Searched the web, nanobot architecture").closest('[data-testid="activity-step"]');
-      const cliRow = screen.getByLabelText("Used Blender, --json project new").closest('[data-testid="activity-step"]');
-      const fetchRow = screen.getByText("example.com/diagram").closest('[data-testid="activity-step"]');
-
-      expect(searchRow).not.toBeNull();
-      expect(cliRow).not.toBeNull();
-      expect(fetchRow).not.toBeNull();
-      expect(searchRow!.compareDocumentPosition(cliRow!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(cliRow!.compareDocumentPosition(fetchRow!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      openLiveActivity(/^Reading page/);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(3);
+      expect(rows[0]).toHaveTextContent("Searched web nanobot architecture");
+      expect(rows[1]).toHaveTextContent("Blender --json project new");
+      expect(rows[2]).toHaveTextContent("Readingexample.com/diagram");
+      expect(rows[0].compareDocumentPosition(rows[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(rows[1].compareDocumentPosition(rows[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
 
     resetSubScenario();
 
-    // Rejected CLI app calls labeled as failed without title or raw error
     {
       render(
         <AgentActivityCluster
@@ -1871,18 +1977,14 @@ describe("AgentActivityCluster", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Worked" }));
 
-      const row = screen.getByLabelText("Could not use GitHub, --json repo view").closest(
-        '[data-testid="activity-step"]',
-      );
-      expect(row).toBeInTheDocument();
+      const row = within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line");
+      expect(row).toHaveTextContent("GitHub failed --json repo view");
       expect(row).not.toHaveAttribute("title");
       expect(screen.queryByText("Error: CLI app 'github' not found")).not.toBeInTheDocument();
-      expect(screen.queryByText("Ran CLI")).not.toBeInTheDocument();
     }
   });
 
   it("renders branded MCP tool rows, honors brandLogos preference, and refreshes connecting metadata", async () => {
-    // Branded MCP preset row and brandLogos preference toggle
     {
       render(
         <AgentActivityCluster
@@ -1891,7 +1993,7 @@ describe("AgentActivityCluster", () => {
             role: "tool",
             kind: "trace",
             content: "mcp_browserbase_browser_navigate()",
-            traces: ["mcp_browserbase_browser_navigate({\"url\":\"https://example.com\"})"],
+            traces: ['mcp_browserbase_browser_navigate({"url":"https://example.com"})'],
             toolEvents: [
               {
                 phase: "start",
@@ -1908,20 +2010,27 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.getByLabelText("Opening example.com, Browserbase")).toBeInTheDocument();
-      expect(screen.queryByText("Using")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Calling Browserbase/ })).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Opening example.com Browserbase");
       expect(screen.queryByText(/browser_navigate/)).not.toBeInTheDocument();
       const mark = screen.getByTestId("activity-mcp-logo-browserbase");
       expect(mark.querySelector("img")).toHaveAttribute("src", BROWSERBASE_MCP.icons![0].src);
       act(() => writeLocalPreferences({ ...DEFAULT_LOCAL_PREFS, brandLogos: false }));
       expect(mark.querySelector("svg")).toBeInTheDocument();
       expect(mark.querySelector("img")).toBeNull();
+      act(() => writeLocalPreferences({ ...DEFAULT_LOCAL_PREFS, brandLogos: true }));
+      openLiveActivity(/^Calling Browserbase/);
+      const content = screen.getByTestId("agent-activity-content");
+      expect(content).toHaveTextContent("Opening example.com Browserbase");
+      expect(within(content).getByTestId("activity-mcp-logo-browserbase").querySelector("img")).toHaveAttribute(
+        "src",
+        BROWSERBASE_MCP.icons![0].src,
+      );
       expect(screen.queryByText(/mcp_browserbase_browser_navigate/)).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Rechecks connecting MCP metadata on activity demand and observes subsequent settings updates
     {
       const catalog = getToolsCatalog({}, "token");
       const preset = { ...BROWSERBASE_MCP, name: "team_docs", icons: [], runtime_status: "connecting" };
@@ -1945,8 +2054,7 @@ describe("AgentActivityCluster", () => {
     }
   });
 
-  it("renders web search source rows, hosted X search, credential redaction, and persisted search errors", () => {
-    // Web search results as lightweight branded source rows
+  it("renders clean web search links without duplicate trailing host, hosted X search, credential redaction, and persisted search errors", () => {
     {
       const line = 'web_search({"query":"agent frameworks"})';
       render(
@@ -1982,47 +2090,29 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      openLiveActivity();
-      expect(screen.getByLabelText("Searched the web, agent frameworks")).toBeInTheDocument();
-      expect(screen.queryByText("2 sources")).not.toBeInTheDocument();
+      openLiveActivity(/^Searching web/);
+      const content = screen.getByTestId("agent-activity-content");
+      expect(within(content).getAllByTestId("activity-line")).toHaveLength(1);
+      expect(within(content).getByTestId("activity-line")).toHaveTextContent("Searched web agent frameworks");
 
-      const openAiLink = screen.getByText("OpenAI Agents SDK").closest("a");
-      const anthropicLink = screen.getByText("Building effective agents").closest("a");
+      const openAiLink = screen.getByRole("link", { name: "OpenAI Agents SDK" });
+      const anthropicLink = screen.getByRole("link", { name: "Building effective agents" });
       expect(openAiLink).toHaveAttribute(
         "href",
         "https://openai.com/index/new-tools-for-building-agents/",
       );
-      expect(openAiLink).not.toHaveAttribute("title");
       expect(anthropicLink).toHaveAttribute(
         "href",
         "https://www.anthropic.com/engineering/building-effective-agents",
       );
-      expect(screen.getByText("openai.com/index/new-tools-for-building-agents")).toBeInTheDocument();
-      expect(screen.getByText("anthropic.com/engineering/building-effective-agents")).toBeInTheDocument();
-      expect(screen.getByTestId("activity-web-favicon-openai.com")).toBeInTheDocument();
-      expect(screen.getByTestId("activity-web-favicon-anthropic.com")).toBeInTheDocument();
+      expect(screen.queryByText("openai.com/index/new-tools-for-building-agents")).not.toBeInTheDocument();
+      expect(screen.queryByText("anthropic.com/engineering/building-effective-agents")).not.toBeInTheDocument();
       expect(screen.queryByText("Internal dashboard")).not.toBeInTheDocument();
       expect(screen.queryByText("Build and deploy agentic applications.")).not.toBeInTheDocument();
-      const searchStep = screen.getByLabelText("Searched the web, agent frameworks").closest(
-        '[data-testid="activity-step"]',
-      );
-      const openAiStep = openAiLink!.closest('[data-testid="activity-step"]');
-      const anthropicStep = anthropicLink!.closest('[data-testid="activity-step"]');
-      expect(openAiStep).toContainElement(
-        screen.getByText("openai.com/index/new-tools-for-building-agents"),
-      );
-      expect(anthropicStep).toContainElement(
-        screen.getByText("anthropic.com/engineering/building-effective-agents"),
-      );
-      expect(searchStep?.parentElement).toBe(openAiStep?.parentElement);
-      expect(searchStep?.parentElement).toBe(anthropicStep?.parentElement);
-      expect(searchStep?.parentElement?.querySelector("ul, li, section")).toBeNull();
-      expect(screen.getAllByTestId("activity-step")).toHaveLength(3);
     }
 
     resetSubScenario();
 
-    // Hosted X search as an explicit search activity
     {
       const line = 'x_search({"query":"nanobot oauth"})';
       render(
@@ -2048,14 +2138,13 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      expect(screen.getByLabelText("Searched X, nanobot oauth")).toBeInTheDocument();
-      expect(screen.queryByText(/Completed X search/i)).not.toBeInTheDocument();
-      expect(screen.getAllByTestId("activity-step")).toHaveLength(1);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveTextContent("Searched X nanobot oauth");
     }
 
     resetSubScenario();
 
-    // Redacts credentials from web search queries, titles, and links
     {
       const query = "release notes access_token=signed-secret";
       const line = `web_search(${JSON.stringify({ query })})`;
@@ -2085,18 +2174,17 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
+      const content = screen.getByTestId("agent-activity-content");
       expect(screen.queryByText(/signed-secret|secret1234|url-secret/)).not.toBeInTheDocument();
-      expect(screen.getByLabelText("Searched the web, release notes access_token=<redacted>")).toBeInTheDocument();
-      expect(screen.getByText("Release <redacted>")).toBeInTheDocument();
-      expect(screen.getByText("Release <redacted>").closest("a")).toHaveAttribute(
-        "href",
-        "https://example.com/release",
+      expect(within(content).getByTestId("activity-line")).toHaveTextContent(
+        "Searched web release notes access_token=<redacted>",
       );
+      const link = screen.getByRole("link", { name: "Release <redacted>" });
+      expect(link).toHaveAttribute("href", "https://example.com/release");
     }
 
     resetSubScenario();
 
-    // Persisted search start + error renders as one human-readable action
     {
       const line = 'web_search({"query":"site:linkedin.com/company Evomap startup"})';
       render(
@@ -2137,15 +2225,16 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.getAllByTestId("activity-step")).toHaveLength(1);
-      expect(screen.getByLabelText("Could not search LinkedIn, Evomap startup")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Search LinkedIn failed Evomap startup");
+      openLiveActivity(/^Searching web/);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveTextContent("Search LinkedIn failed Evomap startup");
       expect(screen.queryByText(/site:linkedin/i)).not.toBeInTheDocument();
-      expect(screen.queryByText("Web research")).not.toBeInTheDocument();
     }
   });
 
   it("renders web fetch traces, plain-text progress, completed links, private target redaction, and excludes embeds", () => {
-    // Public web fetch trace with site favicon
     {
       render(
         <AgentActivityCluster
@@ -2164,15 +2253,17 @@ describe("AgentActivityCluster", () => {
 
       const favicon = screen.getByTestId("activity-web-favicon-auth0.com");
       expect(favicon).toHaveAttribute("src", expect.stringContaining("auth0.com"));
-      const row = screen.getByText("auth0.com/blog/jwt-security-best-practices").closest(
-        '[data-testid="activity-step"]',
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent(
+        "Readingauth0.com/blog/jwt-security-best-practices",
       );
-      expect(row).toHaveTextContent("Reading");
+      openLiveActivity(/^Reading page/);
+      const link = screen.getByRole("link", { name: "auth0.com/blog/jwt-security-best-practices" });
+      expect(link).toHaveAttribute("href", "https://auth0.com/blog/jwt-security-best-practices");
+      expect(link.closest('[data-testid="activity-line"]')).toHaveTextContent("Reading");
     }
 
     resetSubScenario();
 
-    // Plain-text fetch progress with site favicon
     {
       render(
         <AgentActivityCluster
@@ -2190,15 +2281,13 @@ describe("AgentActivityCluster", () => {
       );
 
       expect(screen.getByTestId("activity-web-favicon-auth0.com")).toBeInTheDocument();
-      const row = screen.getByText("auth0.com/blog/jwt-security-best-practices").closest(
-        '[data-testid="activity-step"]',
-      );
-      expect(row).toHaveTextContent("Reading");
+      openLiveActivity(/^Reading page/);
+      const link = screen.getByRole("link", { name: "auth0.com/blog/jwt-security-best-practices" });
+      expect(link.closest('[data-testid="activity-line"]')).toHaveTextContent("Reading");
     }
 
     resetSubScenario();
 
-    // Completed fetch as one linked title and URL row
     {
       const line = 'web_fetch({"url":"https://example.com/docs"})';
       render(
@@ -2224,17 +2313,16 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      const title = screen.getByText("Example documentation");
-      const url = screen.getByText("example.com/docs");
-      const row = title.closest('[data-testid="activity-step"]');
-      expect(row).toContainElement(url);
-      expect(title.closest("a")).toHaveAttribute("href", "https://example.com/docs");
-      expect(screen.getAllByTestId("activity-step")).toHaveLength(1);
+      const content = screen.getByTestId("agent-activity-content");
+      const rows = within(content).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveTextContent("Read");
+      const link = within(rows[0]).getByRole("link", { name: "Example documentation" });
+      expect(link).toHaveAttribute("href", "https://example.com/docs");
     }
 
     resetSubScenario();
 
-    // Does not request favicons for private web fetch targets
     {
       render(
         <AgentActivityCluster
@@ -2252,13 +2340,17 @@ describe("AgentActivityCluster", () => {
       );
 
       expect(screen.queryByTestId("activity-web-favicon-localhost")).not.toBeInTheDocument();
-      expect(screen.getByText("Reading Private address")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Reading Private address");
+      expect(screen.queryByText("http://localhost:3000/dashboard")).not.toBeInTheDocument();
+      openLiveActivity(/^Reading page/);
+      expect(within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line")).toHaveTextContent(
+        "Reading Private address",
+      );
       expect(screen.queryByText("http://localhost:3000/dashboard")).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Keeps tool event embeds out of the flat activity list
     {
       render(
         <AgentActivityCluster
@@ -2286,16 +2378,17 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.queryByText("Web")).not.toBeInTheDocument();
-      const row = screen.getByText("example.com").closest('[data-testid="activity-step"]');
-      expect(row).toHaveTextContent("Read");
-      expect(screen.queryByText(/Found image/i)).not.toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Readexample.com");
+      expect(screen.queryByRole("img", { name: "Homepage screenshot" })).not.toBeInTheDocument();
+      openLiveActivity(/^Reading page/);
+      expect(within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line")).toHaveTextContent(
+        "Readexample.com",
+      );
       expect(screen.queryByRole("img", { name: "Homepage screenshot" })).not.toBeInTheDocument();
     }
   });
 
-  it("presents generic tools, grouped internal searches, shell summaries, time checks, and redacts failures and secrets", () => {
-    // Generic tool traces as one-line semantic actions
+  it("presents generic tools, grouped internal searches, frameless shell mini-terminals, time checks, and redacts failures and secrets", () => {
     {
       render(
         <AgentActivityCluster
@@ -2316,17 +2409,17 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      openLiveActivity();
-      expect(screen.getByText("Found files *.tsx")).toBeInTheDocument();
-      expect(screen.getByText("Listed files memory")).toBeInTheDocument();
-      expect(screen.getByText("Searching files “dream_cursor”")).toBeInTheDocument();
-      expect(screen.queryByText("Technical details")).not.toBeInTheDocument();
-      expect(document.querySelector("details")).not.toBeInTheDocument();
+      openLiveActivity(/^Searching/);
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows.map((row) => row.textContent)).toEqual([
+        "Found *.tsx",
+        "Listed memory",
+        "Searching “dream_cursor”",
+      ]);
     }
 
     resetSubScenario();
 
-    // Groups repeated searches over internal tool results without exposing raw paths
     {
       const pattern = "Jul (1[0-7]), 2026|July (1[0-7]), 2026|2026-07-(1[0-7])";
       const secondPattern = "Anthropic|OpenAI|DeepMind";
@@ -2353,8 +2446,8 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      const run = screen.getByLabelText(/Reviewed sources.*2 files/).closest('[data-testid="activity-step"]');
-      expect(run).toBeInTheDocument();
+      const row = within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line");
+      expect(row).toHaveTextContent("Reviewed 2 files");
       expect(screen.queryByText(firstPath)).not.toBeInTheDocument();
       expect(screen.queryByText(secondPath)).not.toBeInTheDocument();
       expect(screen.queryByText(pattern)).not.toBeInTheDocument();
@@ -2365,7 +2458,6 @@ describe("AgentActivityCluster", () => {
 
     resetSubScenario();
 
-    // Surfaces generic tool failures without dumping their arguments or secrets
     {
       const args = { pattern: "needle", path: "workspace/file.txt" };
       const line = `grep(${JSON.stringify(args)})`;
@@ -2396,10 +2488,8 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      const row = screen.getByText("Could not search files “needle”").closest(
-        '[data-testid="activity-step"]',
-      );
-      expect(row).toBeInTheDocument();
+      const row = within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line");
+      expect(row).toHaveTextContent("Search failed “needle”");
       expect(row).not.toHaveAttribute("title");
       expect(screen.queryByText(/Permission denied/)).not.toBeInTheDocument();
       expect(screen.queryByText(/super-secret/)).not.toBeInTheDocument();
@@ -2409,7 +2499,6 @@ describe("AgentActivityCluster", () => {
 
     resetSubScenario();
 
-    // Redacts credentials from generic tool URL details
     {
       const line = 'download_asset({"url":"https://user:password@example.com/file?access_token=signed-secret&format=png"})';
       render(
@@ -2429,13 +2518,14 @@ describe("AgentActivityCluster", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
       expect(screen.queryByText(/password|signed-secret/)).not.toBeInTheDocument();
-      expect(screen.getByText("Completed Download asset")).toBeInTheDocument();
+      expect(within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line")).toHaveTextContent(
+        "Download asset",
+      );
       expect(screen.queryByText(/example\.com/)).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Summarizes long shell traces instead of dumping scripts
     {
       const command = [
         "cat << 'EOF' | bash",
@@ -2463,15 +2553,23 @@ describe("AgentActivityCluster", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Worked" }));
 
-      expect(screen.getByLabelText("Ran command cat << 'EOF' | bash, script (6 lines)")).toBeInTheDocument();
+      const cmdRow = within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line");
+      expect(cmdRow).toHaveAttribute("data-trajectory-command", "");
+      expect(cmdRow).toHaveTextContent("$cat << 'EOF' | bash6 lines");
       expect(screen.queryByText(/SECRET_TOKEN/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/sk-test/)).not.toBeInTheDocument();
       expect(screen.queryByText(/for id in/)).not.toBeInTheDocument();
       expect(screen.queryByText(/^Done$/)).not.toBeInTheDocument();
+      expect(screen.queryByTestId("trajectory-terminal-drawer")).not.toBeInTheDocument();
+
+      fireEvent.click(cmdRow);
+      const drawer = screen.getByTestId("trajectory-terminal-drawer");
+      expect(drawer).toHaveTextContent("SECRET_TOKEN=••••");
+      expect(drawer).not.toHaveTextContent("sk-test");
     }
 
     resetSubScenario();
 
-    // Presents time checks as an intent instead of a raw command
     {
       const line = `exec(${JSON.stringify({ command: "date '+%Y-%m-%d %H:%M:%S %Z'" })})`;
       render(
@@ -2489,17 +2587,22 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.getByText("Checking time")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Checking time");
       expect(screen.queryByText(/%Y-%m-%d/)).not.toBeInTheDocument();
-      expect(screen.queryByText("Web")).not.toBeInTheDocument();
+      openLiveActivity();
+      expect(within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line")).toHaveTextContent(
+        "Checking time",
+      );
+      expect(screen.queryByText(/%Y-%m-%d/)).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Does not expose tool inputs or credentials across CLI, MCP, and generic surfaces
     {
-      const cliLine = 'run_cli_app({"name":"blender","args":["--token","xoxb-1234567890-secret","render"],"json":true})';
-      const mcpLine = 'mcp_browserbase_browser_fill({"element":"Password","text":"mcp-private-value"})';
+      const cliArgs = { name: "blender", args: ["--token", "xoxb-1234567890-secret", "render"], json: true };
+      const mcpArgs = { element: "Password", text: "mcp-private-value" };
+      const cliLine = `run_cli_app(${JSON.stringify(cliArgs)})`;
+      const mcpLine = `mcp_browserbase_browser_fill(${JSON.stringify(mcpArgs)})`;
       const genericLine = 'third_party_sync({"token":"sk-proj-1234567890-secret","payload":"private-payload"})';
       const { container } = render(
         <AgentActivityCluster
@@ -2510,6 +2613,12 @@ describe("AgentActivityCluster", () => {
               kind: "trace",
               content: cliLine,
               traces: [cliLine],
+              toolEvents: [{
+                phase: "end",
+                call_id: "call-private-cli",
+                name: "run_cli_app",
+                arguments: cliArgs,
+              }],
               createdAt: 1,
             },
             {
@@ -2518,6 +2627,12 @@ describe("AgentActivityCluster", () => {
               kind: "trace",
               content: mcpLine,
               traces: [mcpLine],
+              toolEvents: [{
+                phase: "end",
+                call_id: "call-private-mcp",
+                name: "mcp_browserbase_browser_fill",
+                arguments: mcpArgs,
+              }],
               createdAt: 2,
             },
             {
@@ -2549,7 +2664,6 @@ describe("AgentActivityCluster", () => {
   });
 
   it("keeps image generation and screenshot statuses to one activity line without secondary evidence rows", () => {
-    // Image generation start -> end stays one activity line
     {
       const message: UIMessage = {
         id: "image-run",
@@ -2569,7 +2683,8 @@ describe("AgentActivityCluster", () => {
         <AgentActivityCluster messages={[message]} isTurnStreaming hasBodyBelow={false} />,
       );
 
-      expect(screen.getByText("Generating image")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Generating image/ })).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Generating image");
 
       rerender(
         <AgentActivityCluster
@@ -2591,13 +2706,14 @@ describe("AgentActivityCluster", () => {
       );
 
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
-      expect(screen.getByText("Generated image")).toBeInTheDocument();
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveTextContent("Generated image");
       expect(screen.queryByRole("img", { name: "generated.png" })).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Image-generation failure remains visible without raw error or title
     {
       render(
         <AgentActivityCluster
@@ -2622,18 +2738,14 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      expect(screen.getByText("Could not generate image")).toBeInTheDocument();
-      const row = screen.getByText("Could not generate image").closest(
-        '[data-testid="activity-step"]',
-      );
-      expect(row).toBeInTheDocument();
+      const row = within(screen.getByTestId("agent-activity-content")).getByTestId("activity-line");
+      expect(row).toHaveTextContent("Image generation failed");
       expect(row).not.toHaveAttribute("title");
       expect(screen.queryByText("Image provider quota exceeded")).not.toBeInTheDocument();
     }
 
     resetSubScenario();
 
-    // Missing evidence does not add a secondary evidence row
     {
       render(
         <AgentActivityCluster
@@ -2657,9 +2769,665 @@ describe("AgentActivityCluster", () => {
         />,
       );
 
-      expect(screen.queryByText("Vision")).not.toBeInTheDocument();
-      expect(screen.getByText("Captured screenshot")).toBeInTheDocument();
+      expect(screen.getByTestId("latest-activity-wheel")).toHaveTextContent("Captured screen");
+      expect(screen.queryByText("missing.png")).not.toBeInTheDocument();
+      openLiveActivity();
+      const rows = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveTextContent("Captured screen");
       expect(screen.queryByText("missing.png")).not.toBeInTheDocument();
     }
+  });
+
+  it("ticks the live elapsed header second-by-second without re-rendering the trajectory tree and freezes on completion", () => {
+    vi.useFakeTimers();
+    try {
+      const startMs = new Date("2026-01-01T00:00:00Z").getTime();
+      vi.setSystemTime(startMs);
+      localStorage.setItem(
+        LOCAL_PREFS_STORAGE_KEY,
+        JSON.stringify({ fileEditDisplayMode: "diff" }),
+      );
+
+      let timestampReads = 0;
+      const trackCreatedAt = (message: UIMessage, createdAt: number): UIMessage => {
+        Object.defineProperty(message, "createdAt", {
+          configurable: true,
+          enumerable: true,
+          get() {
+            timestampReads += 1;
+            return createdAt;
+          },
+        });
+        return message;
+      };
+
+      const messages: UIMessage[] = [
+        trackCreatedAt({
+          id: "r-elapsed",
+          role: "assistant",
+          content: "",
+          reasoning: "planning the trajectory optimization",
+          reasoningStreaming: false,
+          createdAt: startMs,
+        }, startMs),
+        trackCreatedAt({
+          id: "t-elapsed-search",
+          role: "tool",
+          kind: "trace",
+          content: 'grep({"pattern":"setInterval"})',
+          traces: ['grep({"pattern":"setInterval"})'],
+          toolEvents: [{
+            phase: "end",
+            call_id: "call-elapsed-grep",
+            name: "grep",
+            arguments: { pattern: "setInterval" },
+          }],
+          createdAt: startMs + 100,
+        }, startMs + 100),
+        trackCreatedAt({
+          id: "t-elapsed-edit",
+          role: "tool",
+          kind: "trace",
+          content: "edit_file()",
+          traces: ["edit_file()"],
+          fileEdits: [{
+            call_id: "call-elapsed-edit",
+            tool: "edit_file",
+            path: "src/app.tsx",
+            phase: "start",
+            added: 2,
+            deleted: 1,
+            approximate: true,
+            status: "editing",
+            diff: unifiedFileDiff([
+              "--- a/src/app.tsx",
+              "+++ b/src/app.tsx",
+              "@@ -1 +1,2 @@",
+              "-const oldVal = 1;",
+              "+const newVal = 2;",
+              "+export { newVal };",
+            ]),
+          }],
+          createdAt: startMs + 200,
+        }, startMs + 200),
+      ];
+
+      resetRenderCounts();
+      const { rerender } = render(
+        <AgentActivityCluster
+          messages={messages}
+          isTurnStreaming
+          hasBodyBelow={false}
+          startedAtMs={startMs}
+        />,
+      );
+
+      const disclosure = getActivityDisclosure();
+      const headerLabel = within(disclosure).getByText("Editing");
+      expect(disclosure).toHaveAttribute("aria-label", "Editing");
+      expect(headerLabel).toHaveAttribute("data-sheen-text", "Editing");
+      expect(renderCounts.pinnedRail).toBeGreaterThan(0);
+
+      resetRenderCounts();
+      timestampReads = 0;
+
+      for (let second = 1; second <= 5; second += 1) {
+        act(() => { vi.advanceTimersByTime(1_000); });
+        expect(disclosure).toHaveAttribute("aria-label", `Editing ${second}s`);
+        expect(headerLabel).toHaveTextContent(/^Editing$/);
+        expect(within(disclosure).getByText(`${second}s`)).toHaveClass("tabular-nums");
+      }
+
+      expect(renderCounts).toEqual({
+        shell: 0,
+        timeline: 0,
+        pinnedRail: 0,
+        miniGraph: 0,
+        scrollRail: 0,
+        wheel: 0,
+      });
+      expect(timestampReads).toBe(0);
+
+      fireEvent.click(disclosure);
+      expect(screen.getByTestId("agent-activity-content")).toBeVisible();
+      expect(renderCounts.timeline).toBeGreaterThan(0);
+
+      const scrollport = document.querySelector<HTMLDivElement>(".trajectory-shell-scrollport")!;
+      Object.defineProperty(scrollport, "clientHeight", { configurable: true, get: () => 160 });
+      Object.defineProperty(scrollport, "scrollHeight", { configurable: true, get: () => 480 });
+      fireEvent.scroll(scrollport);
+      expect(screen.getByTestId("trajectory-scroll-rail")).toBeInTheDocument();
+
+      resetRenderCounts();
+      timestampReads = 0;
+
+      for (let second = 6; second <= 15; second += 1) {
+        act(() => { vi.advanceTimersByTime(1_000); });
+        expect(disclosure).toHaveAttribute(
+          "aria-label",
+          `Editing ${second}s, Collapse activity`,
+        );
+        expect(disclosure).toHaveTextContent(`Editing ${second}s`);
+        expect(headerLabel).toHaveAttribute("data-sheen-text", "Editing");
+      }
+
+      act(() => { vi.advanceTimersByTime(44_000); });
+      expect(disclosure).toHaveTextContent("Editing 59s");
+      act(() => { vi.advanceTimersByTime(1_000); });
+      expect(disclosure).toHaveTextContent("Editing 1m");
+      act(() => { vi.advanceTimersByTime(1_000); });
+      expect(disclosure).toHaveTextContent("Editing 1m 1s");
+
+      expect(renderCounts).toEqual({
+        shell: 0,
+        timeline: 0,
+        pinnedRail: 0,
+        miniGraph: 0,
+        scrollRail: 0,
+        wheel: 0,
+      });
+      expect(timestampReads).toBe(0);
+
+      fireEvent.click(disclosure);
+      fireEvent.click(disclosure);
+      expect(renderCounts.timeline).toBe(0);
+
+      rerender(
+        <AgentActivityCluster
+          messages={messages}
+          isTurnStreaming={false}
+          hasBodyBelow
+          startedAtMs={startMs}
+          turnLatencyMs={61_000}
+        />,
+      );
+
+      expect(within(getActivityDisclosure()).getByText("Worked 1m 1s")).toBe(headerLabel);
+      expect(headerLabel).not.toHaveAttribute("data-sheen-text");
+
+      resetRenderCounts();
+      timestampReads = 0;
+      act(() => { vi.advanceTimersByTime(10_000); });
+      expect(headerLabel).toHaveTextContent("Worked 1m 1s");
+      expect(renderCounts).toEqual({
+        shell: 0,
+        timeline: 0,
+        pinnedRail: 0,
+        miniGraph: 0,
+        scrollRail: 0,
+        wheel: 0,
+      });
+      expect(timestampReads).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps embedded action buttons and expanded thought links outside row disclosure buttons so Enter/Space never collapses the row", async () => {
+    const user = userEvent.setup();
+    const onOpenFilePreview = vi.fn();
+    await act(async () => {
+      await preloadMarkdownText();
+    });
+    localStorage.setItem(LOCAL_PREFS_STORAGE_KEY, JSON.stringify({ fileEditDisplayMode: "diff" }));
+
+    render(
+      <TooltipProvider>
+        <AgentActivityCluster
+          messages={[
+            {
+              id: "r-link-thought",
+              role: "assistant",
+              content: "",
+              reasoning: "Inspecting [gateway docs](https://example.com/docs) before applying the patch across the activity timeline.",
+              reasoningStreaming: false,
+              createdAt: 1,
+            },
+            {
+              id: "t-actions",
+              role: "tool",
+              kind: "trace",
+              content: 'exec({"command":"pytest tests/test_auth.py"})',
+              traces: ['exec({"command":"pytest tests/test_auth.py"})', "edit_file()"],
+              toolEvents: [{
+                call_id: "exec-1",
+                name: "exec",
+                arguments: { command: "pytest tests/test_auth.py" },
+                phase: "end",
+                result: "1 passed in 0.2s",
+              }],
+              fileEdits: [{
+                call_id: "edit-1",
+                tool: "edit_file",
+                path: "src/auth.py",
+                absolute_path: "/repo/src/auth.py",
+                phase: "end",
+                added: 2,
+                deleted: 1,
+                approximate: false,
+                status: "done",
+                diff: unifiedFileDiff([
+                  "--- a/src/auth.py",
+                  "+++ b/src/auth.py",
+                  "@@ -1 +1,2 @@",
+                  "-ok = False",
+                  "+ok = True",
+                  "+ready = True",
+                ]),
+              }],
+              createdAt: 2,
+            },
+          ]}
+          isTurnStreaming={false}
+          hasBodyBelow={false}
+          expanded
+          onExpandedChange={() => {}}
+          onOpenFilePreview={onOpenFilePreview}
+        />
+      </TooltipProvider>,
+    );
+
+    const thoughtToggle = screen.getByTestId("trajectory-reasoning-row");
+    expect(thoughtToggle.tagName).toBe("BUTTON");
+    await user.click(thoughtToggle);
+    const thoughtDrawer = screen.getByTestId("trajectory-thought-drawer");
+    expect(thoughtToggle.contains(thoughtDrawer)).toBe(false);
+    expect(thoughtDrawer).toHaveClass("scrollbar-thin");
+    const thoughtLink = await within(thoughtDrawer).findByRole("link", { name: /gateway docs/i });
+    thoughtLink.focus();
+    fireEvent.keyDown(thoughtLink, { key: "Enter" });
+    fireEvent.keyDown(thoughtLink, { key: " " });
+    expect(screen.getByTestId("trajectory-thought-drawer")).toBeInTheDocument();
+
+    const cmdRow = document.querySelector<HTMLElement>("[data-trajectory-command]")!;
+    fireEvent.click(cmdRow);
+    const terminalDrawer = screen.getByTestId("trajectory-terminal-drawer");
+    expect(terminalDrawer.querySelector("pre")).toHaveClass("scrollbar-thin");
+    const copyButton = screen.getByRole("button", { name: "Copy command" });
+    expect(copyButton.closest('[role="button"]')).toBeNull();
+    expect(copyButton.parentElement?.closest("button")).toBeNull();
+    copyButton.focus();
+    fireEvent.keyDown(copyButton, { key: "Enter" });
+    fireEvent.keyDown(copyButton, { key: " " });
+    expect(screen.getByTestId("trajectory-terminal-drawer")).toBeInTheDocument();
+
+    const diffToggle = screen.getByTestId("file-edit-diff-toggle");
+    expect(diffToggle.tagName).toBe("BUTTON");
+    expect(screen.getByTestId("file-edit-diff")).toBeInTheDocument();
+    const openFileButton = screen.getByRole("button", { name: /Open file src\/auth\.py/ });
+    expect(diffToggle.contains(openFileButton)).toBe(false);
+    openFileButton.focus();
+    await user.keyboard("{Enter}");
+    expect(onOpenFilePreview).toHaveBeenCalledWith("/repo/src/auth.py");
+    expect(screen.getByTestId("file-edit-diff")).toBeInTheDocument();
+  });
+
+  it("keeps +N file-read chip outside overflow-hidden, preserves popover on keyboard focus, expands clipped short commands, and makes CommitRowLine keyboard focusable", async () => {
+    vi.useFakeTimers();
+    try {
+      const readPaths = [
+        "src/GatewayMiddlewareRouterController.ts",
+        "src/bravo.ts",
+        "src/charlie.ts",
+        "src/delta.ts",
+        "src/echo.ts",
+        "src/foxtrot.ts",
+      ];
+      render(
+        <TooltipProvider>
+          <AgentActivityCluster
+            messages={[{
+              id: "narrow-checks",
+              role: "tool",
+              kind: "trace",
+              content: 'grep({"pattern":"very-long-search-pattern"})',
+              traces: [
+                ...readPaths.map((path) => `read_file(${JSON.stringify({ path })})`),
+                'exec({"command":"pytest tests/gateway/test_session_persistence.py"})',
+                'grep({"pattern":"very-long-search-pattern"})',
+              ],
+              toolEvents: [
+                ...readPaths.map((path, i) => ({
+                  call_id: `r-${i}`,
+                  name: "read_file",
+                  arguments: { path },
+                  phase: "end" as const,
+                })),
+                {
+                  call_id: "short-cmd",
+                  name: "exec",
+                  arguments: { command: "pytest tests/gateway/test_session_persistence.py" },
+                  phase: "end" as const,
+                },
+                {
+                  call_id: "grep-1",
+                  name: "grep",
+                  arguments: { pattern: "very-long-search-pattern" },
+                  phase: "end" as const,
+                },
+              ],
+              createdAt: 1,
+            }]}
+            isTurnStreaming={false}
+            hasBodyBelow={false}
+            expanded
+            onExpandedChange={() => {}}
+            onOpenFilePreview={vi.fn()}
+          />
+        </TooltipProvider>,
+      );
+
+      const overflowBtn = screen.getByTestId("trajectory-multifile-overflow");
+      expect(overflowBtn.parentElement).not.toHaveClass("overflow-hidden");
+      expect(overflowBtn).toHaveClass("shrink-0");
+
+      fireEvent.focus(overflowBtn);
+      const popover = screen.getByTestId("trajectory-multifile-popover");
+      const firstPopoverItem = within(popover).getAllByRole("button")[0];
+      fireEvent.blur(overflowBtn, { relatedTarget: firstPopoverItem });
+      fireEvent.focus(firstPopoverItem);
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(screen.getByTestId("trajectory-multifile-popover")).toBeInTheDocument();
+
+      const grepRow = screen.getByText(/very-long-search-pattern/).closest<HTMLElement>('[data-testid="activity-line"]')!;
+      expect(grepRow).toHaveAttribute("tabindex", "0");
+      expect(grepRow).toHaveAttribute("aria-label");
+
+      resetSubScenario();
+      const origScrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+      const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+      Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+        configurable: true,
+        get() { return this.textContent === "pytest tests/gateway/test_session_persistence.py" ? 380 : 0; },
+      });
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+        configurable: true,
+        get() { return this.textContent === "pytest tests/gateway/test_session_persistence.py" ? 180 : 0; },
+      });
+      try {
+        render(
+          <AgentActivityCluster
+            messages={[{
+              id: "clipped-short-cmd",
+              role: "tool",
+              kind: "trace",
+              content: 'exec({"command":"pytest tests/gateway/test_session_persistence.py"})',
+              traces: ['exec({"command":"pytest tests/gateway/test_session_persistence.py"})'],
+              toolEvents: [{
+                call_id: "clipped-cmd",
+                name: "exec",
+                arguments: { command: "pytest tests/gateway/test_session_persistence.py" },
+                phase: "end",
+              }],
+              createdAt: 1,
+            }]}
+            isTurnStreaming={false}
+            hasBodyBelow={false}
+            expanded
+            onExpandedChange={() => {}}
+          />,
+        );
+        await act(async () => {
+          const nextFrame = new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); });
+          vi.advanceTimersToNextFrame();
+          await nextFrame;
+        });
+        expect(screen.getByTestId("trajectory-terminal-toggle")).toBeInTheDocument();
+        fireEvent.click(document.querySelector<HTMLElement>("[data-trajectory-command]")!);
+        expect(screen.getByTestId("trajectory-terminal-drawer")).toHaveTextContent(
+          "pytest tests/gateway/test_session_persistence.py",
+        );
+      } finally {
+        if (origScrollWidth) Object.defineProperty(HTMLElement.prototype, "scrollWidth", origScrollWidth);
+        else delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+        if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+        else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a compact loading cue for pending deferred traces and reports failures via shared Toast with Retry", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveRetry!: () => void;
+    let attempt = 0;
+    const onLoadTraceDetails = vi.fn(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+      }
+      return new Promise<void>((resolve) => { resolveRetry = resolve; });
+    });
+
+    render(
+      <ToastProvider scopeKey="websocket:trace-toast">
+        <ThreadVisibilityContext.Provider value={true}>
+          <ThreadToastViewport />
+          <AgentActivityCluster
+            messages={[{
+              id: "t-deferred-toast",
+              role: "tool",
+              kind: "trace",
+              content: "",
+              traces: [],
+              traceDetail: { ref: "12.tr-abcdef", bytes: 42_000, traceCount: 2 },
+              createdAt: 1,
+            }]}
+            isTurnStreaming={false}
+            hasBodyBelow={false}
+            traceDetailScope="websocket:trace-toast"
+            onLoadTraceDetails={onLoadTraceDetails}
+          />
+        </ThreadVisibilityContext.Provider>
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
+    expect(screen.getByTestId("trajectory-trace-loading")).toBeInTheDocument();
+
+    await act(async () => { rejectFirst(new Error("Network error")); });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("trajectory-trace-loading")).not.toBeInTheDocument();
+      expect(screen.getByText("Could not load details")).toBeInTheDocument();
+    });
+    expect(within(screen.getByTestId("agent-activity-content")).queryByRole("alert")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onLoadTraceDetails).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("trajectory-trace-loading")).toBeInTheDocument();
+
+    await act(async () => { resolveRetry(); });
+    await waitFor(() => expect(screen.queryByTestId("trajectory-trace-loading")).not.toBeInTheDocument());
+  });
+
+  it("reflects failed/cancelled subagents on collapsed activity headers and renders state chips in TrajectorySubagentRow", () => {
+    const failedTask: ObservedSubagentTask = {
+      task_id: "sub-err-1",
+      session_key: "websocket:sub-err-1",
+      parent_session_key: "websocket:parent-1",
+      title: "Migrate auth keys",
+      task_description: "Migrate legacy auth keys",
+      model_preset: null,
+      state: "error",
+      promoted: false,
+      revision: 2,
+      origin_turn_id: "turn-sub",
+      origin_message_id: null,
+      created_at: 100,
+      completed_at: 112,
+      elapsed_seconds: 12,
+      result: null,
+      stop_reason: null,
+      error: "Connection refused",
+      observedAtMs: 112_000,
+    };
+    const cancelledTask: ObservedSubagentTask = {
+      ...failedTask,
+      task_id: "sub-cancel-1",
+      session_key: "websocket:sub-cancel-1",
+      title: "Drain staging queue",
+      task_description: "Drain staging queue",
+      state: "cancelled",
+      error: null,
+    };
+    const ctxValue = (tasks: ObservedSubagentTask[]): SubagentTasksContextValue => ({
+      sessionKey: "websocket:parent-1",
+      available: true,
+      detailOpen: false,
+      tasks,
+      stoppingId: null,
+      open: vi.fn(),
+      stop: vi.fn(async () => {}),
+      register: vi.fn(),
+    });
+    const makeSubagentTrace = (task: ObservedSubagentTask): UIMessage => ({
+      id: `trace-${task.task_id}`,
+      role: "tool",
+      kind: "trace",
+      turnId: "turn-sub",
+      content: `subagent(${JSON.stringify({ action: "create", label: task.title, task: task.task_description })})`,
+      traces: [`subagent(${JSON.stringify({ action: "create", label: task.title, task: task.task_description })})`],
+      toolEvents: [{
+        call_id: `call-${task.task_id}`,
+        name: "subagent",
+        arguments: { action: "create", label: task.title, task: task.task_description },
+        phase: "end",
+        result: `Started subagent (id: ${task.task_id})`,
+      }],
+      createdAt: 1,
+    });
+
+    const { container } = render(
+      <TooltipProvider>
+        <SubagentTasksContext.Provider value={ctxValue([failedTask, cancelledTask])}>
+          <AgentActivityCluster
+            messages={[makeSubagentTrace(failedTask), makeSubagentTrace(cancelledTask)]}
+            isTurnStreaming={false}
+            hasBodyBelow={false}
+          />
+        </SubagentTasksContext.Provider>
+      </TooltipProvider>,
+    );
+
+    expect(container.querySelector(".activity-shell")).toHaveAttribute("data-state", "error");
+    expect(screen.getByTestId("activity-subagent-status")).toHaveTextContent("Review needed: 1");
+
+    fireEvent.click(getActivityDisclosure());
+    const stateChips = screen.getAllByTestId("trajectory-subagent-state");
+    expect(stateChips.map((el) => el.textContent)).toEqual(["Failed", "Cancelled"]);
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-subagent-surface="trajectory"]');
+    expect(buttons).toHaveLength(2);
+  });
+
+  it("surfaces turn-matched subagent count and attention pill on collapsed deferred traces before detail load", () => {
+    const failedTask: ObservedSubagentTask = {
+      task_id: "sub-def-err",
+      session_key: "websocket:sub-def-err",
+      parent_session_key: "websocket:parent-1",
+      title: "Audit shards",
+      task_description: "Audit shards",
+      model_preset: null,
+      state: "error",
+      promoted: false,
+      revision: 2,
+      origin_turn_id: "turn-deferred-sub",
+      origin_message_id: null,
+      created_at: 100,
+      completed_at: 112,
+      elapsed_seconds: 12,
+      result: null,
+      stop_reason: null,
+      error: "Shard timeout",
+      observedAtMs: 112_000,
+    };
+    const doneTask: ObservedSubagentTask = {
+      ...failedTask,
+      task_id: "sub-def-done",
+      session_key: "websocket:sub-def-done",
+      title: "Verify metrics",
+      state: "done",
+      error: null,
+    };
+    const otherTurnTask: ObservedSubagentTask = {
+      ...failedTask,
+      task_id: "sub-other-turn",
+      session_key: "websocket:sub-other-turn",
+      origin_turn_id: "turn-unrelated",
+      state: "error",
+    };
+    const ctxValue: SubagentTasksContextValue = {
+      sessionKey: "websocket:parent-1",
+      available: true,
+      detailOpen: false,
+      tasks: [failedTask, doneTask, otherTurnTask],
+      stoppingId: null,
+      open: vi.fn(),
+      stop: vi.fn(async () => {}),
+      register: vi.fn(),
+    };
+
+    const { container } = render(
+      <TooltipProvider>
+        <SubagentTasksContext.Provider value={ctxValue}>
+          <AgentActivityCluster
+            messages={[{
+              id: "t-deferred-sub",
+              role: "tool",
+              kind: "trace",
+              turnId: "turn-deferred-sub",
+              content: "",
+              traces: [],
+              traceDetail: { ref: "14.tr-deferred", bytes: 42_000, traceCount: 2 },
+              createdAt: 1,
+            }]}
+            isTurnStreaming={false}
+            hasBodyBelow={false}
+          />
+        </SubagentTasksContext.Provider>
+      </TooltipProvider>,
+    );
+
+    expect(container.querySelector(".activity-shell")).toHaveAttribute("data-state", "error");
+    expect(screen.getByTestId("activity-subagent-status")).toHaveTextContent("Review needed: 1");
+    expect(screen.getByText("2 subtasks")).toBeInTheDocument();
+  });
+
+  it("positions TrajectoryScrollRail pips from measured ratios, centers with left-1/2 for RTL, and notifies onUserScroll on interaction", () => {
+    const scrollNode = document.createElement("div");
+    scrollNode.scrollTo = vi.fn();
+    const onUserScroll = vi.fn();
+    const onDraggingChange = vi.fn();
+
+    const { container } = render(
+      <TrajectoryScrollRail
+        scrollNode={scrollNode}
+        scrollTop={0}
+        scrollHeight={1000}
+        clientHeight={250}
+        markers={[
+          { id: "a", tone: "trunk", ratio: 0.1 },
+          { id: "b", tone: "edit", prominent: true, ratio: 0.85 },
+        ]}
+        onUserScroll={onUserScroll}
+        onDraggingChange={onDraggingChange}
+      />,
+    );
+
+    const rail = screen.getByTestId("trajectory-scroll-rail");
+    expect(rail.innerHTML).not.toContain("start-1/2");
+    expect(container.querySelectorAll(".left-1\\/2").length).toBeGreaterThanOrEqual(4);
+    const pips = rail.querySelectorAll<HTMLSpanElement>("span");
+    expect(pips[0].style.top).toBe("10%");
+    expect(pips[1].style.top).toBe("85%");
+
+    const lens = container.querySelector<HTMLElement>(".trajectory-scroll-lens")!;
+    fireEvent.pointerDown(lens, { button: 0, pointerId: 1, clientY: 10 });
+    expect(onUserScroll).toHaveBeenCalledTimes(1);
+    expect(onDraggingChange).toHaveBeenCalledWith(true);
+    fireEvent.pointerUp(lens, { button: 0, pointerId: 1, clientY: 30 });
+    expect(onDraggingChange).toHaveBeenCalledWith(false);
   });
 });

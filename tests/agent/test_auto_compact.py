@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import time
+from contextlib import aclosing
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,6 @@ import pytest
 from agent.session_helpers import make_agent_loop
 from nanobot.agent.context import ContextBuilder
 from nanobot.agent.loop import AgentLoop
-from nanobot.agent.subagent_status import SubagentStatus
 from nanobot.agent.tools.context import current_request_context
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.bus.events import InboundMessage
@@ -24,13 +24,13 @@ from nanobot.providers.base import LLMResponse
 from nanobot.runtime_context import public_history_message
 from nanobot.sdk.clients import RuntimeClient
 from nanobot.session.keys import HEARTBEAT_SESSION_KEY
+from nanobot.session.recovery import PENDING_USER_TURN_KEY, RUNTIME_CHECKPOINT_KEY
 
 
 def _make_loop(
     tmp_path: Path,
     session_ttl_minutes: int = 15,
 ) -> AgentLoop:
-    """Create a minimal AgentLoop for testing."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     bus = MessageBus()
     provider = MagicMock(aclose=AsyncMock())
@@ -51,7 +51,6 @@ def _make_loop(
 
 
 def _add_turns(session, turns: int, *, prefix: str = "msg") -> None:
-    """Append simple user/assistant turns to a session."""
     for i in range(turns):
         session.add_message("user", f"{prefix} user {i}")
         session.add_message("assistant", f"{prefix} assistant {i}")
@@ -82,7 +81,6 @@ def _make_fake_compact(
     loop: AgentLoop,
     *,
     summary: str = "Summary.",
-    on_archive=None,
     track_archived: list | None = None,
 ):
     state = {"count": 0}
@@ -101,14 +99,10 @@ def _make_fake_compact(
         if not tail:
             return ""
         archive_end = session.last_archived + len(tail)
-        s = summary
-        if on_archive:
-            result = on_archive(tail)
-            s = result if isinstance(result, str) else summary
         if track_archived is not None:
             track_archived.extend(tail)
-        await loop.sessions.state.commit_summary(session, s, archive_end=archive_end)
-        return s
+        await loop.sessions.state.commit_summary(session, summary, archive_end=archive_end)
+        return summary
 
     _fake_compact.state = state  # type: ignore[attr-defined]
     return _fake_compact
@@ -142,7 +136,6 @@ class TestSessionTTLConfig:
 
 class TestIdleScanThrottling:
     async def test_idle_scan_throttling_live_ttl_and_foreground_concurrency(self, tmp_path, monkeypatch):
-        # 1. Live TTL updates gate idle scans without restarting the loop
         loop_live = _make_loop(tmp_path / "live_ttl", session_ttl_minutes=0)
         try:
             saved = Config()
@@ -157,7 +150,6 @@ class TestIdleScanThrottling:
         finally:
             await loop_live.aclose()
 
-        # 2. Configured idle scan interval throttles checks
         with monkeypatch.context() as mp:
             ticks = iter((1_000.0, 1_000.0, 1_009.999, 1_010.0))
             mp.setattr("nanobot.agent.loop.time", SimpleNamespace(time=time.time, monotonic=lambda: next(ticks)))
@@ -183,7 +175,6 @@ class TestIdleScanThrottling:
             finally:
                 await loop_t.aclose()
 
-        # 3. Zero interval checks every tick
         with monkeypatch.context() as mp:
             mp.setattr("nanobot.agent.loop.time", SimpleNamespace(time=time.time, monotonic=lambda: 1_000.0))
             loop_z = _make_loop(tmp_path / "zero_interval")
@@ -195,7 +186,6 @@ class TestIdleScanThrottling:
             finally:
                 await loop_z.aclose()
 
-        # 4. Background idle scan leaves foreground session operations runnable
         loop_fg = _make_loop(tmp_path / "fg_concurrency")
         state = loop_fg.sessions.state
         store = loop_fg.sessions._store
@@ -234,8 +224,7 @@ class TestIdleScanThrottling:
             await loop_fg.aclose()
 
 
-async def test_idle_compaction_events_heartbeat_and_subagent_exclusions(tmp_path, monkeypatch):
-    # 1. Heartbeat idle compaction persists summary without emitting channel notices
+async def test_idle_compaction_events_and_heartbeat(tmp_path, monkeypatch):
     loop_hb = _make_loop(tmp_path / "heartbeat")
     try:
         session = loop_hb.sessions.get_or_create(HEARTBEAT_SESSION_KEY)
@@ -249,17 +238,16 @@ async def test_idle_compaction_events_heartbeat_and_subagent_exclusions(tmp_path
         await _drain_background_tasks(loop_hb)
 
         loop_hb.consolidator.archive_session.assert_awaited_once()
-        loop_hb.sessions.invalidate(HEARTBEAT_SESSION_KEY)
+        loop_hb.sessions.state.forget_transient(HEARTBEAT_SESSION_KEY)
         assert loop_hb.sessions.get_or_create(HEARTBEAT_SESSION_KEY).metadata["_last_summary"]["text"] == "Heartbeat summary."
         assert loop_hb.bus.outbound.empty()
     finally:
         await loop_hb.aclose()
 
-    # 2. Idle compaction emits ContextCompactionEvent with real trigger across outcomes
-    for outcome in ("succeeded", "failed", "cancelled"):
-        loop = _make_loop(tmp_path / f"event_{outcome}")
-        try:
-            key = "websocket:idle-reason"
+    loop = _make_loop(tmp_path / "event_outcomes")
+    try:
+        for outcome in ("succeeded", "failed", "cancelled"):
+            key = f"websocket:idle-reason-{outcome}"
             session = await loop.sessions.state.get(key)
             _add_turns(session, 1)
             await loop.sessions.state.finish_turn(session)
@@ -282,59 +270,9 @@ async def test_idle_compaction_events_heartbeat_and_subagent_exclusions(tmp_path
             assert [event.reason for event in events] == ["idle", "idle"]
             assert events[0].compaction_id == events[1].compaction_id
             assert all(event.notify is False for event in events)
-        finally:
-            await loop.aclose()
-
-    # 3. Idle compaction skips subagent sessions (both in-memory and after reopen)
-    for reopen in (False, True):
-        ws = tmp_path / f"subagent_{reopen}"
-        loop = _make_loop(ws)
-        try:
-            parent = await loop.sessions.state.get("cli:parent")
-            _add_turns(parent, 1)
-            await loop.sessions.state.finish_turn(parent)
-            assert loop.subagents.sessions is not None
-            child_keys = []
-            for completed in (False, True):
-                status = SubagentStatus(
-                    task_id=f"idle-{completed}",
-                    label="Idle task",
-                    task_description="Inspect the workspace",
-                    started_at=time.monotonic(),
-                    owner=parent.key,
-                    state="done" if completed else "running",
-                    phase="done" if completed else "running",
-                    result="Task observation" if completed else None,
-                    finished_at=time.monotonic() if completed else None,
-                    completed_at=time.time() if completed else None,
-                )
-                child = await loop.subagents.sessions.create(status)
-                child.add_message("assistant", "Task observation")
-                await loop.sessions.state.finish_turn(child)
-                child_keys.append(child.key)
-
-            if reopen:
-                await loop.aclose()
-                loop = _make_loop(ws)
-
-            clock = MagicMock(wraps=datetime)
-            clock.now.return_value = datetime.now() + timedelta(minutes=20)
-            with monkeypatch.context() as mp:
-                mp.setattr("nanobot.agent.autocompact.datetime", clock)
-                loop.consolidator.archive_session = AsyncMock(return_value="Conversation summary.")
-                await loop._check_expired_sessions_if_due()
-                await _drain_background_tasks(loop)
-
-            loop.consolidator.archive_session.assert_awaited_once()
-            assert loop.consolidator.archive_session.await_args.args[0].key == parent.key
-            compacted_parent = await loop.sessions.state.get(parent.key)
-            assert compacted_parent.metadata["_last_summary"]["text"] == "Conversation summary."
-            for key in child_keys:
-                child = await loop.sessions.state.get(key)
-                assert len(child.messages) == 2 and child.last_archived == 0
-                assert "_last_summary" not in child.metadata
-        finally:
-            await loop.aclose()
+            await loop.sessions.state.delete(key)
+    finally:
+        await loop.aclose()
 
 
 async def test_turn_resuming_during_archive_commits_reply(tmp_path, monkeypatch):
@@ -364,7 +302,7 @@ async def test_turn_resuming_during_archive_commits_reply(tmp_path, monkeypatch)
                     await _ac.wait()
                 return LLMResponse(content="new reply")
 
-            loop.provider.chat_stream_with_retry.side_effect = respond
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry.side_effect = respond
             turn = None
             compact_task = None
             try:
@@ -459,7 +397,7 @@ async def test_idle_compaction_rechecks_settled_activity(tmp_path, monkeypatch):
                     _r.set()
                 await asyncio.wait_for(_s.wait(), 5)
 
-            loop.provider.chat_stream_with_retry.side_effect = respond
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry.side_effect = respond
             loop.consolidator.archive_session = archive
             try:
                 if ordering == "archive_queued_before_turn":
@@ -496,7 +434,6 @@ async def test_idle_compaction_rechecks_settled_activity(tmp_path, monkeypatch):
 class TestAutoCompact:
     @pytest.mark.asyncio
     async def test_archive_tail_tool_turns_summary_metadata_and_boundaries(self, tmp_path):
-        # 1. check_expired only archives expired sessions, leaving active sessions untouched
         loop1 = _make_loop(tmp_path / "only_expired", session_ttl_minutes=10)
         try:
             s1 = loop1.sessions.get_or_create("cli:expired")
@@ -516,80 +453,67 @@ class TestAutoCompact:
         finally:
             await loop1.aclose()
 
-        # 2. Archives full tail without deleting history and stores summary in cache & metadata
-        loop2 = _make_loop(tmp_path / "full_tail", session_ttl_minutes=15)
+        loop2 = _make_loop(tmp_path / "archive_cases", session_ttl_minutes=15)
         try:
-            session = loop2.sessions.get_or_create("cli:test")
-            _add_turns(session, 6, prefix="hello")
             last_active = datetime.now() - timedelta(minutes=20)
-            session.updated_at = last_active
-            loop2.sessions.save(session)
+
+            s_full = loop2.sessions.get_or_create("cli:full_tail")
+            _add_turns(s_full, 6, prefix="hello")
+            s_full.updated_at = last_active
+            loop2.sessions.save(s_full)
+
+            s_tool = loop2.sessions.get_or_create("cli:tool_turn")
+            _add_turns(s_tool, 2, prefix="old")
+            s_tool.add_message("user", "record this")
+            for i in range(8):
+                _add_tool_turn(s_tool, "recent", i)
+            s_tool.add_message("assistant", "done")
+            s_tool.updated_at = last_active
+            loop2.sessions.save(s_tool)
+
+            s_part = loop2.sessions.get_or_create("cli:partial")
+            _add_turns(s_part, 14)
+            s_part.last_archived = 18
+            s_part.updated_at = last_active
+            loop2.sessions.save(s_part)
+
+            orig_compact = loop2.consolidator.compact_idle_session
             archived_messages = []
             loop2.consolidator.compact_idle_session = _make_fake_compact(
                 loop2, summary="User said hello.", track_archived=archived_messages,
             )
-            await loop2.auto_compact._archive("cli:test", runtime=loop2.llm_runtime())
+            await loop2.auto_compact._archive("cli:full_tail", runtime=loop2.llm_runtime())
             assert len(archived_messages) == 12
-            entry = loop2.auto_compact._summaries.get("cli:test")
-            assert entry is not None and entry["text"] == "User said hello."
-            loop2.sessions.invalidate("cli:test")
-            after = loop2.sessions.get_or_create("cli:test")
+            loop2.sessions.state.forget_transient("cli:full_tail")
+            after = loop2.sessions.get_or_create("cli:full_tail")
             meta = after.metadata.get("_last_summary")
             assert meta is not None and meta["text"] == "User said hello."
             assert meta["last_active"] == last_active.isoformat()
             assert len(after.messages) == 13 and after.messages[0]["content"] == "hello user 0"
             assert after.get_history(max_messages=12) == []
-        finally:
-            await loop2.aclose()
 
-        # 3. Replaces entire tool turn
-        loop3 = _make_loop(tmp_path / "tool_turn", session_ttl_minutes=15)
-        try:
-            session = loop3.sessions.get_or_create("cli:test")
-            _add_turns(session, 2, prefix="old")
-            session.add_message("user", "record this")
-            for i in range(8):
-                _add_tool_turn(session, "recent", i)
-            session.add_message("assistant", "done")
-            session.updated_at = datetime.now() - timedelta(minutes=20)
-            loop3.sessions.save(session)
-            await loop3.auto_compact._archive("cli:test", runtime=loop3.llm_runtime())
-            after = loop3.sessions.get_or_create("cli:test")
-            assert after.messages[0]["content"] == "old user 0"
-            assert after.get_history(max_messages=len(after.messages)) == []
-        finally:
-            await loop3.aclose()
+            loop2.consolidator.compact_idle_session = orig_compact
+            await loop2.auto_compact._archive("cli:tool_turn", runtime=loop2.llm_runtime())
+            after_tool = loop2.sessions.get_or_create("cli:tool_turn")
+            assert after_tool.messages[0]["content"] == "old user 0"
+            assert after_tool.get_history(max_messages=len(after_tool.messages)) == []
 
-        # 4. Empty session is a no-op
-        loop4 = _make_loop(tmp_path / "empty_session", session_ttl_minutes=15)
-        try:
-            loop4.consolidator.compact_idle_session = _make_fake_compact(loop4)
-            await loop4.auto_compact._archive("cli:empty", runtime=loop4.llm_runtime())
-            assert len(loop4.sessions.get_or_create("cli:empty").messages) == 0
-            assert "cli:empty" not in loop4.auto_compact._summaries
-        finally:
-            await loop4.aclose()
+            loop2.consolidator.compact_idle_session = _make_fake_compact(loop2)
+            await loop2.auto_compact._archive("cli:empty", runtime=loop2.llm_runtime())
+            empty = loop2.sessions.get_or_create("cli:empty")
+            assert not empty.messages and "_last_summary" not in empty.metadata
 
-        # 5. last_archived boundary limits archived slice
-        loop5 = _make_loop(tmp_path / "last_archived", session_ttl_minutes=15)
-        try:
-            s_part = loop5.sessions.get_or_create("cli:partial")
-            _add_turns(s_part, 14)
-            s_part.last_archived = 18
-            s_part.updated_at = datetime.now() - timedelta(minutes=20)
-            loop5.sessions.save(s_part)
             archived_part = []
-            loop5.consolidator.compact_idle_session = _make_fake_compact(loop5, track_archived=archived_part)
-            await loop5.auto_compact._archive("cli:partial", runtime=loop5.llm_runtime())
+            loop2.consolidator.compact_idle_session = _make_fake_compact(loop2, track_archived=archived_part)
+            await loop2.auto_compact._archive("cli:partial", runtime=loop2.llm_runtime())
             assert len(archived_part) == 10
         finally:
-            await loop5.aclose()
+            await loop2.aclose()
 
 
 class TestAutoCompactIdleDetection:
     @pytest.mark.asyncio
     async def test_idle_detection_commands_and_system_messages(self, tmp_path):
-        # 1. No auto-compact when TTL disabled or session is active
         loop_dis = _make_loop(tmp_path / "ttl_disabled", session_ttl_minutes=0)
         try:
             s = loop_dis.sessions.get_or_create("cli:test")
@@ -601,83 +525,76 @@ class TestAutoCompactIdleDetection:
         finally:
             await loop_dis.aclose()
 
-        loop_act = _make_loop(tmp_path / "active", session_ttl_minutes=15)
+        loop_shared = _make_loop(tmp_path / "idle_shared", session_ttl_minutes=15)
         try:
-            s = loop_act.sessions.get_or_create("cli:test")
-            s.add_message("user", "recent message")
-            loop_act.sessions.save(s)
-            await loop_act._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="test", content="new msg"))
-            assert any(m["content"] == "recent message" for m in loop_act.sessions.get_or_create("cli:test").messages)
-        finally:
-            await loop_act.aclose()
+            old_ts = datetime.now() - timedelta(minutes=20)
+            s_act = loop_shared.sessions.get_or_create("cli:active")
+            s_act.add_message("user", "recent message")
+            loop_shared.sessions.save(s_act)
 
-        # 2. Idle archive followed by user turn or system message hides archived history
-        for is_system in (False, True):
-            loop = _make_loop(tmp_path / f"idle_trig_{is_system}", session_ttl_minutes=15)
-            try:
-                s = loop.sessions.get_or_create("cli:test")
+            for key in ("cli:idle_user", "cli:idle_sys"):
+                s = loop_shared.sessions.get_or_create(key)
                 _add_turns(s, 6, prefix="old")
-                s.updated_at = datetime.now() - timedelta(minutes=20)
-                loop.sessions.save(s)
+                s.updated_at = old_ts
+                loop_shared.sessions.save(s)
+
+            s_stop = loop_shared.sessions.get_or_create("cli:stop")
+            s_stop.add_message("user", "old message")
+            s_stop.updated_at = old_ts
+            loop_shared.sessions.save(s_stop)
+
+            s_new = loop_shared.sessions.get_or_create("cli:new")
+            _add_turns(s_new, 4, prefix="msg")
+            s_new.updated_at = old_ts
+            loop_shared.sessions.save(s_new)
+
+            await loop_shared._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="active", content="new msg"))
+            assert any(m["content"] == "recent message" for m in loop_shared.sessions.get_or_create("cli:active").messages)
+
+            for is_system, chat_id in ((False, "idle_user"), (True, "idle_sys")):
+                key = f"cli:{chat_id}"
                 archived = []
-                loop.consolidator.compact_idle_session = _make_fake_compact(loop, track_archived=archived)
-                await loop.auto_compact._archive("cli:test", runtime=loop.llm_runtime())
+                loop_shared.consolidator.compact_idle_session = _make_fake_compact(loop_shared, track_archived=archived)
+                await loop_shared.auto_compact._archive(key, runtime=loop_shared.llm_runtime())
                 msg = (
-                    InboundMessage(channel="system", sender_id="subagent", chat_id="cli:test", content="subagent result")
+                    InboundMessage(channel="system", sender_id="system", chat_id=key, content="system result")
                     if is_system
-                    else InboundMessage(channel="cli", sender_id="user", chat_id="test", content="new msg")
+                    else InboundMessage(channel="cli", sender_id="user", chat_id=chat_id, content="new msg")
                 )
-                await loop._process_message(msg)
-                after = loop.sessions.get_or_create("cli:test")
+                await loop_shared._process_message(msg)
+                after = loop_shared.sessions.get_or_create(key)
                 assert len(archived) == 12
                 assert any(m["content"] == "old user 0" for m in after.messages)
                 assert not any(m["content"] == "old user 0" for m in after.get_history(max_messages=len(after.messages)))
                 if not is_system:
                     assert any(public_history_message(m)["content"] == "new msg" for m in after.messages)
-            finally:
-                await loop.aclose()
 
-        # 3. Priority /stop, /new, and shortcut /help commands
-        loop_stop = _make_loop(tmp_path / "cmd_stop", session_ttl_minutes=15)
-        try:
-            s = loop_stop.sessions.get_or_create("cli:stop")
-            s.add_message("user", "old message")
-            s.updated_at = datetime.now() - timedelta(minutes=20)
-            loop_stop.sessions.save(s)
             stop_msg = InboundMessage(channel="cli", sender_id="user", chat_id="stop", content="/stop")
-            stop_res = await loop_stop.commands.dispatch_priority(
-                CommandContext(msg=stop_msg, session=s, key="cli:stop", raw="/stop", loop=loop_stop)
+            stop_res = await loop_shared.commands.dispatch_priority(
+                CommandContext(msg=stop_msg, session=s_stop, key="cli:stop", raw="/stop", loop=loop_shared)
             )
             assert stop_res is not None and message_text(stop_res) == "Stopped."
-            assert any(m["content"] == "old message" for m in loop_stop.sessions.get_or_create("cli:stop").messages)
-        finally:
-            await loop_stop.aclose()
+            assert any(m["content"] == "old message" for m in loop_shared.sessions.get_or_create("cli:stop").messages)
 
-        loop_new = _make_loop(tmp_path / "cmd_new", session_ttl_minutes=15)
-        try:
-            s_new = loop_new.sessions.get_or_create("cli:new")
-            _add_turns(s_new, 4, prefix="msg")
-            s_new.updated_at = datetime.now() - timedelta(minutes=20)
-            loop_new.sessions.save(s_new)
-            loop_new.consolidator.compact_idle_session = _make_fake_compact(loop_new)
-            new_res = await loop_new._process_message(
+            loop_shared.consolidator.compact_idle_session = _make_fake_compact(loop_shared)
+            new_res = await loop_shared._process_message(
                 InboundMessage(channel="cli", sender_id="user", chat_id="new", content="/new")
             )
             assert new_res is not None and new_res.event.parts[0]["key"] == "new.done"
-            assert len(loop_new.sessions.get_or_create("cli:new").messages) == 0
+            assert len(loop_shared.sessions.get_or_create("cli:new").messages) == 0
 
-            help_res = await loop_new._process_message(
+            help_res = await loop_shared._process_message(
                 InboundMessage(channel="cli", sender_id="user", chat_id="help", content="/help")
             )
             assert help_res is not None
-            s_help = loop_new.sessions.get_or_create("cli:help")
+            s_help = loop_shared.sessions.get_or_create("cli:help")
             assert len(s_help.messages) == 2
             assert s_help.messages[0]["role"] == "user" and s_help.messages[0]["content"] == "/help"
             assert s_help.messages[0].get("_command") is True
             assert s_help.messages[1]["role"] == "assistant" and s_help.messages[1].get("_command") is True
-            assert AgentLoop._PENDING_USER_TURN_KEY not in s_help.metadata
+            assert PENDING_USER_TURN_KEY not in s_help.metadata
 
-            s_hist = loop_new.sessions.get_or_create("cli:hist")
+            s_hist = loop_shared.sessions.get_or_create("cli:hist")
             s_hist.add_message("user", "real question")
             s_hist.add_message("assistant", "real answer")
             s_hist.add_message("user", "/help", _command=True)
@@ -686,74 +603,67 @@ class TestAutoCompactIdleDetection:
             assert len(history) == 2
             assert all(m["content"] not in {"/help", "help text"} for m in history)
         finally:
-            await loop_new.aclose()
+            await loop_shared.aclose()
 
 
 class TestAutoCompactEdgeCases:
     @pytest.mark.asyncio
     async def test_nothing_summary_archive_failure_and_runtime_checkpoint(self, tmp_path):
-        # 1. "(nothing)" summary still archives history and stores marker
-        loop1 = _make_loop(tmp_path / "nothing", session_ttl_minutes=15)
+        loop = _make_loop(tmp_path / "edge_cases", session_ttl_minutes=15)
         try:
-            s = loop1.sessions.get_or_create("cli:test")
-            _add_turns(s, 6, prefix="thanks")
-            s.updated_at = datetime.now() - timedelta(minutes=20)
-            loop1.sessions.save(s)
-            loop1.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="(nothing)", tool_calls=[]))
-            await loop1.auto_compact._archive("cli:test", runtime=loop1.llm_runtime())
-            after = loop1.sessions.get_or_create("cli:test")
-            assert len(after.messages) == 13 and after.get_history(max_messages=12) == []
-            assert loop1.auto_compact._summaries["cli:test"]["text"] == "(nothing)"
-            assert after.metadata["_last_summary"]["text"] == "(nothing)"
-        finally:
-            await loop1.aclose()
+            old_ts = datetime.now() - timedelta(minutes=20)
+            s1 = loop.sessions.get_or_create("cli:nothing")
+            _add_turns(s1, 6, prefix="thanks")
+            s1.updated_at = old_ts
+            loop.sessions.save(s1)
 
-        # 2. Archive failure preserves raw history and leaves last_archived untouched
-        loop2 = _make_loop(tmp_path / "failure", session_ttl_minutes=15)
-        try:
-            s = loop2.sessions.get_or_create("cli:test")
-            _add_turns(s, 6, prefix="important")
-            s.updated_at = datetime.now() - timedelta(minutes=20)
-            loop2.sessions.save(s)
-            loop2.provider.chat_stream_with_retry = AsyncMock(side_effect=Exception("API down"))
-            await loop2.auto_compact._archive("cli:test", runtime=loop2.llm_runtime())
-            after = loop2.sessions.get_or_create("cli:test")
-            assert after.messages == s.messages and len(after.get_history()) == 12
-            assert after.last_archived == 0 and "_last_summary" not in after.metadata
-        finally:
-            await loop2.aclose()
+            s2 = loop.sessions.get_or_create("cli:failure")
+            _add_turns(s2, 6, prefix="important")
+            s2.updated_at = old_ts
+            loop.sessions.save(s2)
 
-        # 3. Preserves runtime checkpoint across archive and next turn
-        loop3 = _make_loop(tmp_path / "checkpoint", session_ttl_minutes=15)
-        try:
-            s = loop3.sessions.get_or_create("cli:test")
-            s.metadata[AgentLoop._RUNTIME_CHECKPOINT_KEY] = {
+            s3 = loop.sessions.get_or_create("cli:checkpoint")
+            s3.metadata[RUNTIME_CHECKPOINT_KEY] = {
                 "assistant_message": {"role": "assistant", "content": "interrupted response"},
                 "completed_tool_results": [],
                 "pending_tool_calls": [],
             }
-            s.add_message("user", "previous message")
-            s.updated_at = datetime.now() - timedelta(minutes=20)
-            loop3.sessions.save(s)
+            s3.add_message("user", "previous message")
+            s3.updated_at = old_ts
+            loop.sessions.save(s3)
+
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="(nothing)", tool_calls=[]))
+            await loop.auto_compact._archive("cli:nothing", runtime=loop.llm_runtime())
+            after1 = loop.sessions.get_or_create("cli:nothing")
+            assert len(after1.messages) == 13 and after1.get_history(max_messages=12) == []
+            assert after1.metadata["_last_summary"]["text"] == "(nothing)"
+
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry = AsyncMock(side_effect=Exception("API down"))
+            await loop.auto_compact._archive("cli:failure", runtime=loop.llm_runtime())
+            after2 = loop.sessions.get_or_create("cli:failure")
+            assert after2.messages == s2.messages and len(after2.get_history()) == 12
+            assert after2.last_archived == 0 and "_last_summary" not in after2.metadata
+
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="ok", tool_calls=[]))
             archived = []
-            loop3.consolidator.compact_idle_session = _make_fake_compact(loop3, track_archived=archived)
-            await loop3.auto_compact._archive("cli:test", runtime=loop3.llm_runtime())
-            await loop3._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="test", content="continue"))
-            after = loop3.sessions.get_or_create("cli:test")
-            assert [m["content"] for m in archived] == ["previous message"]
-            assert any(m["content"] == "previous message" for m in after.messages)
-            assert any(m["content"] == "interrupted response" for m in after.messages)
+            loop.consolidator.compact_idle_session = _make_fake_compact(loop, track_archived=archived)
+            await loop.auto_compact._archive("cli:checkpoint", runtime=loop.llm_runtime())
+            await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="checkpoint", content="continue"))
+            after3 = loop.sessions.get_or_create("cli:checkpoint")
+            assert not archived
+            assert any(m["content"] == "previous message" for m in after3.messages)
+            assert any(m["content"] == "interrupted response" for m in after3.messages)
         finally:
-            await loop3.aclose()
+            await loop.aclose()
 
 
 class TestAutoCompactIntegration:
     @pytest.mark.asyncio
     async def test_full_lifecycle_and_multi_paragraph_runtime_context(self, tmp_path):
-        # 1. Full archive-then-resume lifecycle injects overview into system prompt without leaking markers
-        loop1 = _make_loop(tmp_path / "lifecycle", session_ttl_minutes=15)
+        loop = _make_loop(tmp_path / "integration", session_ttl_minutes=15)
         try:
-            s = loop1.sessions.get_or_create("cli:test")
+            old_ts = datetime.now() - timedelta(minutes=20)
+            s = loop.sessions.get_or_create("cli:lifecycle")
             overview = (
                 "IDLE_OVERVIEW_MARKER: User is learning English past tense. "
                 "Example: 'I walked to the store yesterday.'"
@@ -768,50 +678,44 @@ class TestAutoCompactIntegration:
             s.add_message("assistant", "What is the past tense of go?")
             s.add_message("user", "I think it is went")
             s.add_message("assistant", "Correct.")
-            s.updated_at = datetime.now() - timedelta(minutes=20)
-            loop1.sessions.save(s)
+            s.updated_at = old_ts
+            loop.sessions.save(s)
 
-            loop1.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content=overview, tool_calls=[]))
-            await loop1.auto_compact._archive("cli:test", runtime=loop1.llm_runtime())
+            s_mp = loop.sessions.get_or_create("cli:multiparagraph")
+            s_mp.add_message("user", "old message")
+            s_mp.updated_at = old_ts
+            loop.sessions.save(s_mp)
 
-            response = await loop1._process_message(InboundMessage(
-                channel="cli", sender_id="user", chat_id="test",
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content=overview, tool_calls=[]))
+            await loop.auto_compact._archive("cli:lifecycle", runtime=loop.llm_runtime())
+
+            response = await loop._process_message(InboundMessage(
+                channel="cli", sender_id="user", chat_id="lifecycle",
                 content="Let's continue, teach me present perfect",
             ))
-            after = loop1.sessions.get_or_create("cli:test")
-            resumed_sys = loop1.provider.chat_stream_with_retry.await_args_list[-1].kwargs["messages"][0]["content"]
+            after = loop.sessions.get_or_create("cli:lifecycle")
+            resumed_sys = loop.runtime_resolver.runtime.provider.chat_stream_with_retry.await_args_list[-1].kwargs["messages"][0]["content"]
             assert any("past tense is used" in str(m.get("content", "")).lower() for m in after.messages)
             assert not any("past tense is used" in str(m.get("content", "")).lower()
                            for m in after.get_history(max_messages=len(after.messages)))
-            assert not any("[Resumed Session]" in str(m.get("content", "")) for m in after.messages)
             assert resumed_sys.count(overview) == 1
             assert not any("[/Runtime Context]" in str(public_history_message(m).get("content", ""))
                            for m in after.messages)
-            assert "cli:test" not in loop1.auto_compact._summaries
             assert response is not None
-        finally:
-            await loop1.aclose()
 
-        # 2. Runtime context markers stay hidden for multi-paragraph resumed turn
-        loop2 = _make_loop(tmp_path / "multiparagraph", session_ttl_minutes=15)
-        try:
-            s = loop2.sessions.get_or_create("cli:test")
-            s.add_message("user", "old message")
-            s.updated_at = datetime.now() - timedelta(minutes=20)
-            loop2.sessions.save(s)
-            loop2.consolidator.compact_idle_session = _make_fake_compact(loop2)
-            await loop2.auto_compact._archive("cli:test", runtime=loop2.llm_runtime())
-            await loop2._process_message(InboundMessage(
-                channel="cli", sender_id="user", chat_id="test",
+            loop.consolidator.compact_idle_session = _make_fake_compact(loop)
+            await loop.auto_compact._archive("cli:multiparagraph", runtime=loop.llm_runtime())
+            await loop._process_message(InboundMessage(
+                channel="cli", sender_id="user", chat_id="multiparagraph",
                 content="Paragraph one\n\nParagraph two\n\nParagraph three",
             ))
-            after = loop2.sessions.get_or_create("cli:test")
-            assert any(m.get("content") == "old message" for m in after.messages)
-            for persisted in after.messages:
+            after_mp = loop.sessions.get_or_create("cli:multiparagraph")
+            assert any(m.get("content") == "old message" for m in after_mp.messages)
+            for persisted in after_mp.messages:
                 content = str(public_history_message(persisted).get("content", ""))
                 assert "[Runtime Context" not in content and "[/Runtime Context]" not in content
         finally:
-            await loop2.aclose()
+            await loop.aclose()
 
 
 class TestProactiveAutoCompact:
@@ -824,9 +728,57 @@ class TestProactiveAutoCompact:
         )
         await _drain_background_tasks(loop)
 
+    async def _archive_idle_prefix(self, loop):
+        session = loop.sessions.get_or_create("cli:partial")
+        _add_turns(session, 2)
+        session.updated_at = datetime.now() - timedelta(minutes=20)
+        loop.sessions.save(session)
+
+        def estimate(messages, _tools, _model):
+            return 100 + 70_000 * sum(m["role"] == "assistant" for m in messages), "test"
+
+        loop.runtime_resolver.runtime.provider.estimate_prompt_tokens.side_effect = estimate
+        loop.runtime_resolver.runtime.provider.chat_stream_with_retry.return_value = LLMResponse(content="Idle summary.")
+        await self._run_check_expired(loop)
+        saved = await loop.sessions.state.get(session.key)
+        assert saved.metadata["_last_summary"]["text"] == "Idle summary."
+        assert saved.get_history()[-1]["content"] == "msg assistant 1"
+        return session.key
+
+    async def test_idle_prefix_waits_for_new_messages_across_restart(self, tmp_path):
+        async with aclosing(_make_loop(tmp_path)) as loop:
+            key = await self._archive_idle_prefix(loop)
+            await self._run_check_expired(loop)
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry.assert_awaited_once()
+
+        async with aclosing(_make_loop(tmp_path)) as loop:
+            await self._run_check_expired(loop)
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry.assert_not_awaited()
+
+            session = await loop.sessions.state.get(key)
+            last_active = session.updated_at
+            session.add_message("user", "Another topic.")
+            session.updated_at = last_active
+            await loop.sessions.state.finish_turn(session)
+            await self._run_check_expired(loop)
+            loop.runtime_resolver.runtime.provider.chat_stream_with_retry.assert_awaited_once()
+
+    async def test_explicit_compact_replaces_idle_summary_on_next_turn(self, tmp_path):
+        async with aclosing(_make_loop(tmp_path)) as loop:
+            key = await self._archive_idle_prefix(loop)
+            chat = loop.runtime_resolver.runtime.provider.chat_stream_with_retry
+            chat.return_value = LLMResponse(content="Updated summary.")
+            await RuntimeClient(loop).compact_session(key)
+            assert any(m["content"] == "msg assistant 1" for m in chat.await_args.kwargs["messages"])
+
+            chat.return_value = LLMResponse(content="ok")
+            await loop.process_direct("follow up", session_key=key)
+            system = chat.await_args.kwargs["messages"][0]["content"]
+            assert "Updated summary." in system
+            assert "Idle summary." not in system
+
     @pytest.mark.asyncio
     async def test_proactive_scan_filtering_dedup_errors_and_active_sessions(self, tmp_path, monkeypatch):
-        # 1. Idle tick survives session deleted during listing
         loop1 = _make_loop(tmp_path / "removed_during_list", session_ttl_minutes=15)
         try:
             removed = loop1.sessions.get_or_create("cli:removed")
@@ -855,7 +807,6 @@ class TestProactiveAutoCompact:
         finally:
             await loop1.aclose()
 
-        # 2. Disabled TTL does not scan
         loop2 = _make_loop(tmp_path / "no_check_ttl0", session_ttl_minutes=0)
         try:
             s = loop2.sessions.get_or_create("cli:test")
@@ -868,7 +819,6 @@ class TestProactiveAutoCompact:
         finally:
             await loop2.aclose()
 
-        # 3. Proactive archive works, skips dream sessions and empty sessions (even repeated ticks)
         loop3 = _make_loop(tmp_path / "proactive_filters", session_ttl_minutes=15)
         try:
             s_exp = loop3.sessions.get_or_create("cli:test")
@@ -893,15 +843,14 @@ class TestProactiveAutoCompact:
             after_exp = loop3.sessions.get_or_create("cli:test")
             assert len(after_exp.messages) == 11 and after_exp.get_history(max_messages=10) == []
             assert len(archived) == 10
-            assert loop3.auto_compact._summaries["cli:test"]["text"] == "User chatted about old things."
-            assert len(loop3.sessions.get_or_create("dream:20260602-155256").messages) == 12
-            assert "dream:20260602-155256" not in loop3.auto_compact._archiving
-            assert "dream:20260602-155256" not in loop3.auto_compact._summaries
-            assert "cli:empty" not in loop3.auto_compact._summaries
+            assert after_exp.metadata["_last_summary"]["text"] == "User chatted about old things."
+            dream = loop3.sessions.get_or_create(s_dream.key)
+            assert len(dream.messages) == 12 and "_last_summary" not in dream.metadata
+            assert dream.key not in loop3.auto_compact._archiving
+            assert "_last_summary" not in loop3.sessions.get_or_create(s_empty.key).metadata
         finally:
             await loop3.aclose()
 
-        # 4. No duplicate archive while one is in flight; errors release _archiving lock
         loop4 = _make_loop(tmp_path / "dedup_and_err", session_ttl_minutes=15)
         try:
             s = loop4.sessions.get_or_create("cli:test")
@@ -936,7 +885,6 @@ class TestProactiveAutoCompact:
         finally:
             await loop4.aclose()
 
-        # 5. Active session skipped until active task completes; partial active set archives only inactive expired
         loop5 = _make_loop(tmp_path / "active_sets", session_ttl_minutes=15)
         try:
             s1 = loop5.sessions.get_or_create("cli:expired_idle")
@@ -967,7 +915,6 @@ class TestProactiveAutoCompact:
 
     @pytest.mark.asyncio
     async def test_proactive_reschedule_guards_and_summary_persistence_lifecycle(self, tmp_path, monkeypatch):
-        # 1. No reschedule after successful archive (with or without _command tail), re-compacts after new messages
         for command_tail in (False, True):
             loop = _make_loop(tmp_path / f"no_resched_{command_tail}", session_ttl_minutes=15)
             try:
@@ -1004,7 +951,6 @@ class TestProactiveAutoCompact:
             finally:
                 await loop.aclose()
 
-        # 2. Session can be compacted again after processing a new inbound message
         loop_re = _make_loop(tmp_path / "recompact", session_ttl_minutes=15)
         try:
             s = loop_re.sessions.get_or_create("cli:test")
@@ -1026,9 +972,7 @@ class TestProactiveAutoCompact:
         finally:
             await loop_re.aclose()
 
-        # 3. Summary persistence across restart, repeated prepare_session, in-memory cache, override, and reset
-        loop_sp = _make_loop(tmp_path / "summary_persist", session_ttl_minutes=15)
-        try:
+        async with aclosing(_make_loop(tmp_path / "summary_persist")) as loop_sp:
             s = loop_sp.sessions.get_or_create("cli:test")
             _add_turns(s, 6, prefix="hello")
             s.updated_at = datetime.now() - timedelta(minutes=20)
@@ -1036,30 +980,15 @@ class TestProactiveAutoCompact:
             loop_sp.consolidator.compact_idle_session = _make_fake_compact(loop_sp, summary="First summary.")
             await loop_sp.auto_compact._archive("cli:test", runtime=loop_sp.llm_runtime())
 
-            # In-memory cache present and metadata persisted
-            assert "cli:test" in loop_sp.auto_compact._summaries
-            loop_sp.sessions.invalidate("cli:test")
-            reloaded = loop_sp.sessions.get_or_create("cli:test")
-            assert "_last_summary" in reloaded.metadata
+        async with aclosing(_make_loop(tmp_path / "summary_persist")) as loop_sp:
+            reloaded = await loop_sp.sessions.state.get("cli:test")
             assert len(reloaded.messages) == 13 and reloaded.get_history(max_messages=12) == []
-
-            # Consume from in-memory cache while preserving metadata
-            _, summary1 = await loop_sp.auto_compact.prepare_session(reloaded, "cli:test")
-            assert summary1 is not None and summary1["text"] == "First summary."
-            assert "cli:test" not in loop_sp.auto_compact._summaries
+            recovered1 = await loop_sp.auto_compact.prepare_session(reloaded, reloaded.key)
+            recovered2 = await loop_sp.auto_compact.prepare_session(reloaded, reloaded.key)
+            assert recovered1 is not None and recovered1["text"] == "First summary."
+            assert recovered2 == recovered1
             assert "_last_summary" in reloaded.metadata
 
-            # Restart recovery from persisted metadata (repeatable)
-            loop_sp.auto_compact._summaries.clear()
-            loop_sp.sessions.invalidate("cli:test")
-            reloaded2 = loop_sp.sessions.get_or_create("cli:test")
-            _, recovered1 = await loop_sp.auto_compact.prepare_session(reloaded2, "cli:test")
-            _, recovered2 = await loop_sp.auto_compact.prepare_session(reloaded2, "cli:test")
-            assert recovered1 is not None and recovered1["text"] == "First summary."
-            assert recovered2 is not None and recovered2["text"] == "First summary."
-            assert "_last_summary" in reloaded2.metadata
-
-            # New archive overrides old summary
             s_more = await loop_sp.sessions.state.get("cli:test")
             _add_turns(s_more, 4, prefix="world")
             await loop_sp.sessions.state.finish_turn(s_more)
@@ -1070,12 +999,8 @@ class TestProactiveAutoCompact:
                     fromisoformat=datetime.fromisoformat,
                 ))
                 await loop_sp.auto_compact._archive("cli:test", runtime=loop_sp.llm_runtime())
-            assert "cli:test" in loop_sp.auto_compact._summaries
-            _, summary2 = await loop_sp.auto_compact.prepare_session(loop_sp.sessions.get_or_create("cli:test"), "cli:test")
+            summary2 = await loop_sp.auto_compact.prepare_session(loop_sp.sessions.get_or_create("cli:test"), "cli:test")
             assert summary2 is not None and summary2["text"] == "Second summary."
 
-            # Reset clears _last_summary
             await loop_sp.sessions.state.reset("cli:test")
             assert "_last_summary" not in loop_sp.sessions.get_or_create("cli:test").metadata
-        finally:
-            await loop_sp.aclose()

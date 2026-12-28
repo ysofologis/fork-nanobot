@@ -39,7 +39,7 @@ def _mk_ctx(key: str, workspace: Path):
         ),
         web_config=SimpleNamespace(search=SimpleNamespace(provider=None, api_key=None)),
         _active_tasks={},
-        subagents=SimpleNamespace(get_running_count_by_session=lambda k: 0),
+        subagents=SimpleNamespace(get_running_count_by_parent=lambda k: 0),
         _start_time=0,
     )
     msg = InboundMessage(

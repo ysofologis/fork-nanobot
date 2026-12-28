@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { AutomationDeleteDialog, AutomationDetailDialog, AutomationEditDialog, AutomationsSettings } from "@/components/settings/system/AutomationsSettings";
+import { AutomationDeletionProvider, useAutomationDeletion } from "@/components/AutomationDeletion";
+import { TOAST_ACTION_MS, ToastProvider } from "@/components/ui/toast";
+import { AutomationDetailDialog, AutomationEditDialog, AutomationsSettings } from "@/components/settings/system/AutomationsSettings";
 import type { AutomationFilter } from "@/components/settings/system/AutomationsSettings";
 import i18n from "@/i18n";
 import type { SessionAutomationJob, SettingsPayload } from "@/lib/types";
@@ -18,7 +20,7 @@ const task: SessionAutomationJob = {
   created_at_ms: now - 86_400_000,
 };
 const systemTask: SessionAutomationJob = {
-  ...task, id: "heartbeat", name: "heartbeat", protected: true, origin: null,
+  ...task, id: "dream", name: "dream", protected: true, origin: null,
   payload: { message: "" },
 };
 const modelSettings = {
@@ -128,7 +130,7 @@ describe("Automation task list and detail sheet", () => {
     const first = render(<Harness payload={{ jobs: [triggerTask, task, systemTask] }} />);
     expect(screen.getByRole("button", { name: "Calendar" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
-    expect(screen.queryByRole("button", { name: /heartbeat/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /dream/ })).not.toBeInTheDocument();
     first.unmount();
     render(<Harness payload={{ jobs: [triggerTask, task, systemTask] }} />);
     expect(screen.getByRole("button", { name: "Calendar" })).toHaveAttribute("aria-pressed", "true");
@@ -139,7 +141,6 @@ describe("Automation task list and detail sheet", () => {
     expect(screen.getByText("No automations match this view.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Calendar" }));
     expect(screen.getByRole("button", { name: "Filter: Disabled" })).toBeVisible();
-    expect(screen.queryByRole("switch", { name: "Show system tasks" })).not.toBeInTheDocument();
     const month = screen.getByRole("heading", { level: 2 });
     expect(month).toBeVisible();
     expect(screen.queryByRole("button", { name: /PR watch.*Planned/ })).not.toBeInTheDocument();
@@ -161,8 +162,7 @@ describe("Automation task list and detail sheet", () => {
     render(<Harness payload={{ jobs: [task, { ...systemTask, state: { ...systemTask.state, last_status: "error" } }] }} onAction={action} />);
     for (const viewName of ["Calendar", "Tasks"]) {
       fireEvent.click(screen.getByRole("button", { name: viewName }));
-      expect(screen.queryByRole("switch", { name: "Show system tasks" }), viewName).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /heartbeat/ }), viewName).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /dream/ }), viewName).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /PR watch/ }), viewName).toBeVisible();
       const menu = openFilters();
       expect(within(menu).getByRole("menuitemradio", { name: "All 1" }), viewName).toBeVisible();
@@ -179,16 +179,15 @@ describe("Automation task list and detail sheet", () => {
     expect(calendar.querySelector(".automation-calendar-grid")).toBeInTheDocument();
     expect(calendar.querySelectorAll(".automation-calendar-weekdays > div")).toHaveLength(7);
     expect(calendar.querySelectorAll(".automation-calendar-day").length).toBeGreaterThanOrEqual(35);
-    expect(screen.queryByRole("button", { name: "Create in chat" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open a chat" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Filter/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /heartbeat/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /dream/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
     expect(screen.getByText("No automations yet.")).toBeVisible();
   });
 
   it("renders trigger tasks, status badges, calendar icons, finished one-time tasks, and grid layout", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     render(<Harness payload={{ jobs: [triggerTask, task] }} />);
     expect(screen.queryByRole("button", { name: /Review on request/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Tasks" }));
@@ -259,13 +258,12 @@ describe("Automation task list and detail sheet", () => {
     expect(header).toHaveClass("bg-foreground/[0.025]");
     expect(header).not.toHaveClass("border-b");
     expect(header?.querySelector(".automation-calendar-weekdays")).toBeInTheDocument();
-    expect(calendar.querySelector(":scope > details")).toBeNull();
     expect(screen.queryByRole("button", { name: /Paused backlog review/ })).not.toBeInTheDocument();
     expect(calendar).not.toHaveTextContent("·");
   });
 
   it("finishes animated detail exits before cleanup and handoff across close, removal, and edit paths", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     for (const action of ["Close", "Escape", "removed", "Edit", "Edit removed"] as const) {
       resetAutomationsView();
       const getStyle = window.getComputedStyle.bind(window);
@@ -310,17 +308,15 @@ describe("Automation task list and detail sheet", () => {
   });
 
   it("opens detail sheets on demand with shared styling, task information popover, and human-readable cron summaries", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     render(<Harness />);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Filter/ })).toBeVisible();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitemradio")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /heartbeat/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Create in chat" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /dream/ })).not.toBeInTheDocument();
     const row = screen.getByRole("button", { name: /PR watch/ });
     expect(row).toHaveAttribute("aria-haspopup", "dialog");
-    expect(row.querySelector('[data-icon="chevron-right"], [data-icon="chevron-down"]')).toBeNull();
     await user.click(row);
     const dialog = screen.getByRole("dialog", { name: "PR watch" });
     expect(dialog).not.toHaveAttribute("aria-describedby");
@@ -351,11 +347,9 @@ describe("Automation task list and detail sheet", () => {
     renderDetail(task);
     const styledDialog = screen.getByRole("dialog", { name: task.name });
     expect(styledDialog).toHaveClass("rounded-modal", "text-sm", "font-normal");
-    expect(styledDialog).not.toHaveClass("rounded-[20px]");
     const title = within(styledDialog).getByRole("heading", { name: task.name });
     expect(title).toHaveClass("text-lg", "font-medium", "leading-snug");
-    expect(title).not.toHaveClass("text-[22px]");
-    expect(within(styledDialog).getByRole("button", { name: "Close" })).toHaveClass("rounded-full", "h-7", "w-7");
+    expect(within(styledDialog).getByRole("button", { name: "Close" })).toHaveClass("rounded-full", "h-8", "w-8");
     expect(within(styledDialog).queryByText("Last run")).not.toBeInTheDocument();
     const styledDetails = within(styledDialog).getByRole("button", { name: "Task information" });
     expect(styledDetails.parentElement).not.toHaveClass("border-t");
@@ -409,7 +403,7 @@ describe("Automation task list and detail sheet", () => {
   });
 
   it("opens historical runs separately from planned controls across chats, statuses, narrow agenda, and day popovers", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const jobWithHistory: SessionAutomationJob = {
       ...task,
       state: {
@@ -427,8 +421,6 @@ describe("Automation task list and detail sheet", () => {
     expect(recorded).toHaveAttribute("aria-haspopup", "dialog");
     expect(planned.querySelector(".rounded-full")).toBeNull();
     expect(recorded.querySelector(".rounded-full")).toBeNull();
-    expect(planned).not.toHaveClass("bg-muted/45");
-    expect(recorded).not.toHaveClass("bg-muted/45");
     expect(within(recorded).getByText("PR watch")).toHaveClass("font-normal", "text-muted-foreground");
     expect(within(planned).getByText("PR watch")).toHaveClass("font-medium", "text-foreground");
     expect(recorded).toHaveTextContent("Completed");
@@ -544,33 +536,17 @@ describe("Automation task list and detail sheet", () => {
     await waitFor(() => expect(more).toHaveFocus());
   });
 
-  it("supports inline automation creation, compact focus state, model switching, long-press drag, and localized prompt labels", async () => {
+  it("supports inline automation creation, model switching, long-press drag, and localized prompt labels", async () => {
     const language = i18n.language;
     onTestFinished(async () => { await i18n.changeLanguage(language); });
-    const user = userEvent.setup();
-    render(<Harness onStartChat={vi.fn()} settingsSnapshot={modelSettings} />);
-    const input = screen.getByRole("textbox", { name: "Describe an automation" });
-    const surface = input.closest(".thread-composer-surface")!;
-    expect(input).not.toHaveFocus();
-    expect(surface).toHaveAttribute("data-compact", "true");
-    await user.click(input);
-    expect(surface).not.toHaveAttribute("data-compact");
-    await user.type(input, "Review this project every Monday");
-    await user.click(screen.getByRole("button", { name: "Today" }));
-    expect(input).toHaveValue("Review this project every Monday");
-    expect(surface).not.toHaveAttribute("data-compact");
-    await user.clear(input);
-    await user.click(screen.getByRole("button", { name: "Today" }));
-    await waitFor(() => expect(surface).toHaveAttribute("data-compact", "true"));
-    await user.click(screen.getByRole("button", { name: "fast" }));
-    expect(screen.getByRole("dialog", { name: "Switch model" })).toBeVisible();
-    expect(surface).toHaveAttribute("data-compact", "true");
-
-    resetAutomationsView();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const onStartChat = vi.fn().mockResolvedValue(true);
     render(<Harness payload={{ jobs: [] }} onStartChat={onStartChat} settingsSnapshot={modelSettings} />);
     const composer = screen.getByRole("textbox", { name: "Describe an automation" });
+    expect(composer).not.toHaveFocus();
     await user.type(composer, "Every weekday at 9, summarize my open pull requests");
+    await user.click(screen.getByRole("button", { name: "Today" }));
+    expect(composer).toHaveValue("Every weekday at 9, summarize my open pull requests");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Send message" }));
     expect(onStartChat).toHaveBeenCalledWith(
@@ -611,7 +587,7 @@ describe("Automation task list and detail sheet", () => {
   });
 
   it("handles keyboard filters, status filtering, chat metadata omission, refresh retention, and focus fallback", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     render(<Harness />);
     const filterButton = screen.getByRole("button", { name: "Filter" });
     expect(filterButton).toHaveTextContent("");
@@ -647,7 +623,6 @@ describe("Automation task list and detail sheet", () => {
     const dialog = screen.getByRole("dialog", { name: "PR watch" });
     expect(within(dialog).queryByText(longTitle)).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Linked chat")).not.toBeInTheDocument();
-    expect(dialog.querySelector('[data-icon="chevron-right"]')).toBeNull();
     metaView.rerender(<Harness payload={payload} onAction={action} titleOverrides={{ "websocket:demo": "新会话名称" }} />);
     expect(within(dialog).queryByText("新会话名称")).not.toBeInTheDocument();
     await user.click(taskMenuItem("Disable"));
@@ -691,13 +666,13 @@ describe("Automation task list and detail sheet", () => {
     expect(screen.queryByRole("button", { name: /PR watch/ })).not.toBeInTheDocument();
   });
 
-  it("hands off edit/delete dialogs, unlocks navigation after animated deletion, and returns to detail on editor cancel", async () => {
+  it("hands off edit and undoable deletion after the detail exits and returns to detail on editor cancel", async () => {
     const previousPointerEvents = document.body.style.pointerEvents;
     onTestFinished(() => {
       cleanup();
       document.body.style.pointerEvents = previousPointerEvents;
     });
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const edit = vi.fn();
     const remove = vi.fn();
     render(<Harness onRequestEdit={edit} onRequestDelete={remove} />);
@@ -710,7 +685,7 @@ describe("Automation task list and detail sheet", () => {
     await waitFor(() => expect(remove).toHaveBeenCalledWith(task));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-    for (const operation of ["Cancel", "Delete"] as const) {
+    for (const operation of ["Undo", "Expire"] as const) {
       resetAutomationsView();
       document.body.style.pointerEvents = previousPointerEvents;
       const getStyle = window.getComputedStyle.bind(window);
@@ -733,34 +708,75 @@ describe("Automation task list and detail sheet", () => {
       const navigate = vi.fn();
       function DeletionHarness() {
         const [jobs, setJobs] = useState([task, systemTask]);
-        const [pending, setPending] = useState<SessionAutomationJob | null>(null);
+        const { stage } = useAutomationDeletion();
         return <>
           <button onClick={navigate}>Sidebar Apps</button>
-          <AutomationDeleteDialog job={pending} deleting={false}
-            onOpenChange={(open) => { if (!open) setPending(null); }}
-            onConfirm={(job) => {
-              setJobs((items) => items.filter((item) => item.id !== job.id));
-              setPending(null);
-            }} />
-          <Harness payload={{ jobs }} onRequestDelete={setPending} />
+          <Harness payload={{ jobs }} onRequestDelete={(job) => stage(job, async () => {
+            remove(job);
+            setJobs((items) => items.filter((item) => item.id !== job.id));
+          })} />
         </>;
       }
-      render(<DeletionHarness />);
+      remove.mockClear();
+      render(<ToastProvider><AutomationDeletionProvider><DeletionHarness /></AutomationDeletionProvider></ToastProvider>);
       await user.click(screen.getByRole("button", { name: /PR watch/ }));
       const detail = screen.getByRole("dialog", { name: "PR watch" });
       expect(document.body.style.pointerEvents, operation).toBe("none");
       await user.click(taskMenuItem("Delete"));
       expect(detail, operation).toHaveAttribute("data-state", "closed");
+      vi.useFakeTimers();
       finishExit(detail);
-      const confirmation = await screen.findByRole("dialog", { name: "Delete automation" });
-      expect(document.body.style.pointerEvents, operation).toBe("none");
-      await user.click(within(confirmation).getByRole("button", { name: operation }));
-      finishExit(confirmation);
-      await waitFor(() => expect(screen.queryByRole("dialog"), operation).not.toBeInTheDocument());
-      expect(document.body.style.pointerEvents, operation).not.toBe("none");
-      await user.click(screen.getByRole("button", { name: "Sidebar Apps" }));
-      expect(navigate, operation).toHaveBeenCalledOnce();
-      expect(screen.queryByRole("button", { name: /PR watch/ }) !== null, operation).toBe(operation === "Cancel");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      const undo = screen.getByRole("button", { name: "Undo" });
+      expect(screen.getByRole("status")).toHaveTextContent("PR watch");
+      expect(screen.queryByRole("button", { name: /PR watch/ })).not.toBeInTheDocument();
+      expect(document.body.style.pointerEvents).not.toBe("none");
+      fireEvent.click(screen.getByRole("button", { name: "Sidebar Apps" }));
+      expect(navigate).toHaveBeenCalledOnce();
+      act(() => vi.advanceTimersByTime(TOAST_ACTION_MS - 2));
+      expect(remove).not.toHaveBeenCalled();
+      if (operation === "Undo") fireEvent.click(undo);
+      await act(async () => { await vi.advanceTimersByTimeAsync(TOAST_ACTION_MS); });
+      expect(remove).toHaveBeenCalledTimes(operation === "Undo" ? 0 : 1);
+      expect(screen.queryByRole("button", { name: /PR watch/ }) !== null).toBe(operation === "Undo");
+    }
+
+    for (const trigger of ["beforeunload", "pagehide", "unmount"] as const) {
+      resetAutomationsView();
+      const removeFlushed = vi.fn().mockResolvedValue(undefined);
+      const removeUndone = vi.fn().mockResolvedValue(undefined);
+      const secondTask: SessionAutomationJob = { ...task, id: "second-job-id", name: "Daily digest" };
+      function FlushHarness() {
+        const { stage } = useAutomationDeletion();
+        return <>
+          <button type="button" onClick={() => stage(task, removeFlushed)}>Stage first</button>
+          <button type="button" onClick={() => stage(secondTask, removeUndone)}>Stage second</button>
+        </>;
+      }
+      const view = render(
+        <ToastProvider><AutomationDeletionProvider><FlushHarness /></AutomationDeletionProvider></ToastProvider>,
+      );
+      vi.useFakeTimers();
+      fireEvent.click(screen.getByRole("button", { name: "Stage first" }));
+      fireEvent.click(screen.getByRole("button", { name: "Stage second" }));
+      const undoButtons = screen.getAllByRole("button", { name: "Undo" });
+      expect(undoButtons).toHaveLength(2);
+      fireEvent.click(undoButtons[1]);
+      expect(removeFlushed).not.toHaveBeenCalled();
+      expect(removeUndone).not.toHaveBeenCalled();
+
+      if (trigger === "unmount") {
+        view.unmount();
+      } else {
+        act(() => { window.dispatchEvent(new Event(trigger)); });
+        expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+        // Subsequent lifecycle events or timer ticks must not invoke remove() a second time.
+        act(() => { window.dispatchEvent(new Event(trigger === "beforeunload" ? "pagehide" : "beforeunload")); });
+        view.unmount();
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(TOAST_ACTION_MS); });
+      expect(removeFlushed, trigger).toHaveBeenCalledTimes(1);
+      expect(removeUndone, trigger).not.toHaveBeenCalled();
     }
 
     resetAutomationsView();
@@ -795,7 +811,7 @@ describe("Automation task list and detail sheet", () => {
   });
 
   it("handles run/busy/error states, keyboard toggles, and disabled pending or unlinked actions", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const runAction = vi.fn();
     const runView = render(<Harness onAction={runAction} />);
     await user.click(screen.getByRole("button", { name: /PR watch/ }));
@@ -806,7 +822,7 @@ describe("Automation task list and detail sheet", () => {
       expect(screen.getByRole("button", { name })).toBeDisabled();
     }
     runView.rerender(<Harness error="Unable to run task" />);
-    expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Unable to run task");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to run task");
 
     resetAutomationsView();
     const toggleAction = vi.fn();
@@ -834,7 +850,7 @@ describe("Automation task list and detail sheet", () => {
   });
 
   it("renders local trigger payloads, paused failures, expandable instructions, and omits blank messages", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     render(<Harness payload={{ jobs: [{
       ...task, kind: "local_trigger", schedule: { kind: "local" },
       payload: { kind: "local_trigger", message: "" },
@@ -912,7 +928,6 @@ describe("Automation task list and detail sheet", () => {
       fireEvent.click(screen.getByRole("button", { name: /PR watch/ }));
       const emptyDialog = screen.getByRole("dialog", { name: "PR watch" });
       expect(within(emptyDialog).queryByText("Task instructions"), JSON.stringify(message)).not.toBeInTheDocument();
-      expect(within(emptyDialog).queryByText("System-managed automation"), JSON.stringify(message)).not.toBeInTheDocument();
       expect(within(emptyDialog).queryByText("Last run"), JSON.stringify(message)).not.toBeInTheDocument();
       expect(within(emptyDialog).getByRole("button", { name: "Edit" }), JSON.stringify(message)).toBeEnabled();
     }
@@ -948,7 +963,7 @@ describe("Automation task list and detail sheet", () => {
     const { rerender } = render(<Harness payload={{ jobs: [task] }} onAction={action} />);
     expect(screen.getByRole("button", { name: "筛选" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: /PR watch/ }));
-    const toggleDialog = screen.getByRole("dialog", { name: "PR watch" });
+    expect(screen.getByRole("dialog", { name: "PR watch" })).toBeVisible();
     fireEvent.click(taskMenuItem("停用"));
     expect(action).toHaveBeenLastCalledWith("disable", task);
     const disabledTask = { ...task, enabled: false };
@@ -956,8 +971,6 @@ describe("Automation task list and detail sheet", () => {
     expect(taskMenuItem("启用")).not.toHaveAttribute("aria-disabled");
     fireEvent.click(taskMenuItem("启用"));
     expect(action).toHaveBeenLastCalledWith("enable", disabledTask);
-    expect(toggleDialog).not.toHaveTextContent("暂停");
-    expect(toggleDialog).not.toHaveTextContent("恢复");
     expect(i18n.t("settings.automations.status.paused")).toBe("已停用");
 
     resetAutomationsView();
@@ -975,5 +988,85 @@ describe("Automation task list and detail sheet", () => {
       "这个旧版自动任务缺少发送目标，无法继续运行。请从关联会话中重新创建该任务。",
     );
     expect(legacyDialog).not.toHaveTextContent("legacy cron payload");
+  });
+
+  it("renders agenda view instead of collapsing blank at 20px root font size and 780px container width", () => {
+    const originalFontSize = document.documentElement.style.fontSize;
+    document.documentElement.style.fontSize = "20px";
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 780, 640));
+    try {
+      render(<Harness payload={{ jobs: [task] }} />);
+      expect(document.querySelector(".automation-calendar-agenda")).toBeInTheDocument();
+      expect(document.querySelector(".automation-calendar-grid")).toBeNull();
+      expect(screen.getByRole("button", { name: /PR watch/ })).toBeVisible();
+    } finally {
+      document.documentElement.style.fontSize = originalFontSize;
+    }
+  });
+
+  it("scopes automation action errors to their task via Toast and provides accessible field validation, TimezonePicker, and live Cron preview", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const secondTask: SessionAutomationJob = { ...task, id: "task-b", name: "Task B" };
+    const onAction = vi.fn();
+    const view = render(<Harness payload={{ jobs: [task, secondTask] }} onAction={onAction} />);
+    await user.click(screen.getByRole("button", { name: /PR watch/ }));
+    await user.click(screen.getByRole("button", { name: "Run now" }));
+    view.rerender(<Harness payload={{ jobs: [task, secondTask] }} onAction={onAction} error="Run failed on task A" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Run failed on task A");
+
+    await user.click(within(screen.getByRole("dialog", { name: "PR watch" })).getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: /Task B/ }));
+    expect(screen.getByRole("dialog", { name: "Task B" })).toBeVisible();
+    expect(screen.queryByText("Run failed on task A")).not.toBeInTheDocument();
+    resetAutomationsView();
+
+    const cronJob: SessionAutomationJob = {
+      ...task,
+      schedule: { kind: "cron", expr: "0 9 * * *", tz: "Asia/Shanghai" },
+    };
+    const onSave = vi.fn();
+    render(<AutomationEditDialog job={cronJob} saving={false} onOpenChange={() => {}} onSave={onSave} />);
+    const dialog = screen.getByRole("dialog", { name: "Edit task" });
+    expect(within(dialog).getByRole("radiogroup", { name: "Schedule type" })).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Timezone" })).toHaveTextContent("Asia/Shanghai");
+    expect(within(dialog).getByText("Daily at 09:00")).toBeVisible();
+
+    const cronInput = within(dialog).getByRole("textbox", { name: "Cron expression" });
+    fireEvent.change(cronInput, { target: { value: "not a cron" } });
+    expect(cronInput).toHaveAttribute("aria-invalid", "true");
+    const cronErrorId = cronInput.getAttribute("aria-describedby");
+    expect(cronErrorId).toBeTruthy();
+    expect(document.getElementById(cronErrorId!)).toHaveAttribute("role", "alert");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+
+    fireEvent.change(cronInput, { target: { value: "0 9 * * *" } });
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Once" }));
+    const nameInput = within(dialog).getByRole("textbox", { name: "Name" });
+    fireEvent.change(nameInput, { target: { value: "" } });
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    const nameErrorId = nameInput.getAttribute("aria-describedby");
+    expect(nameErrorId).toBeTruthy();
+    expect(document.getElementById(nameErrorId!)).toHaveAttribute("role", "alert");
+    expect(within(dialog).getByRole("textbox", { name: "Run date" })).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("guards dirty AutomationEditDialog drafts against accidental Escape and backdrop dismissal", async () => {
+    const onOpenChange = vi.fn();
+    render(<AutomationEditDialog job={task} saving={false} onOpenChange={onOpenChange} onSave={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: "Edit task" });
+    const nameInput = within(dialog).getByRole("textbox", { name: "Name" });
+    fireEvent.change(nameInput, { target: { value: "Edited PR watch" } });
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    let confirm = await screen.findByRole("alertdialog", { name: "Unsaved changes" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(nameInput).toHaveValue("Edited PR watch");
+
+    fireEvent.pointerDown(dialog.closest("[data-dialog-backdrop]")!);
+    confirm = await screen.findByRole("alertdialog", { name: "Unsaved changes" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 });

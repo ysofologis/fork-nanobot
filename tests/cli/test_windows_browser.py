@@ -30,7 +30,7 @@ class RecordingInput(io.BytesIO):
 def _patch_launcher(monkeypatch, platform="win32"):
     with monkeypatch.context() as mp:
         kernel = MagicMock()
-        kernel.GetCurrentPackageFullName.return_value = 15700  # APPMODEL_ERROR_NO_PACKAGE
+        kernel.GetCurrentPackageFullName.return_value = 15700
         mp.setattr(ctypes, "WinDLL", lambda _: kernel, raising=False)
         process = SimpleNamespace(
             stdin=RecordingInput(), stdout=io.BytesIO(b"1"), kill=MagicMock(), wait=MagicMock(),
@@ -72,8 +72,8 @@ def test_windows_launcher_pipe_handoff_and_store_python_prompt(monkeypatch, caps
             assert capsys.readouterr() == ("", "")
 
     with _patch_launcher(monkeypatch, "win32") as (_, spawn, kernel):
-        kernel.GetCurrentPackageFullName.return_value = 122  # ERROR_INSUFFICIENT_BUFFER
-        assert not webui_support._open_webui_browser("http://localhost/#/?bootstrapSecret=synthetic-only", wait=False)
+        kernel.GetCurrentPackageFullName.return_value = 122
+        assert not webui_support._open_webui_browser("http://localhost/#/?bootstrapSecret=synthetic-only")
         spawn.assert_not_called()
         output = capsys.readouterr()
         assert "Open the link above." in " ".join(output.out.split())
@@ -279,7 +279,7 @@ def test_windows_security_descriptors_acl_type_and_open_invariants(monkeypatch):
         mp.setattr(ctypes, "WinDLL", lambda name, **_: libraries[name], raising=False)
         mp.setattr(browser, "Path", PureWindowsPath)
         api = browser._WindowsFiles()
-        assert token_kinds == [1, 1]  # Never TokenOwner (4), even for elevated callers.
+        assert token_kinds == [1, 1]
         assert str(api.base) == location.value
         with api.descriptor() as attrs:
             assert attrs.lpSecurityDescriptor == ctypes.addressof(descriptor)
@@ -435,8 +435,6 @@ def test_private_redirect_staging_and_stale_file_cleanup(tmp_path, monkeypatch):
 
 
 def test_helper_lifetime_is_independent_of_client_pipes(tmp_path):
-    # Exercise the actual _serve lifecycle in a real child, without launching a
-    # browser or claiming to emulate Windows ACLs on non-Windows test hosts.
     path = tmp_path / "synthetic.html"
     script = "\n".join([
         "import importlib.util, pathlib, sys",
@@ -501,7 +499,7 @@ def test_linux_and_wsl_browser_launch_and_fallback(monkeypatch, capsys):
             mp.setattr(
                 webui_support.webbrowser, "get", lambda: pytest.fail("Linux browser selected in WSL"),
             )
-            assert webui_support._open_webui_browser(url, wait=False), url
+            assert webui_support._open_webui_browser(url), url
             args, options = spawn.call_args
             assert args[0][0] == "powershell.exe"
             assert "-NoProfile" in args[0] and "-NonInteractive" in args[0]
@@ -521,7 +519,7 @@ def test_linux_and_wsl_browser_launch_and_fallback(monkeypatch, capsys):
             webui_support, "_launch_unix_browser", lambda _: pytest.fail("unsafe raw URL fallback"),
         )
         assert not webui_support._open_webui_browser(
-            "http://localhost/#/?bootstrapSecret=synthetic-only", wait=False,
+            "http://localhost/#/?bootstrapSecret=synthetic-only",
         )
         output = capsys.readouterr()
         assert "Open the link above." in " ".join(output.out.split())
