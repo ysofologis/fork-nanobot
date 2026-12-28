@@ -16,7 +16,6 @@ def is_empty_summary(text: str) -> bool:
 
 
 def is_summary_checkpoint(message: Mapping[str, Any]) -> bool:
-    """Identify the durable boundary of a replacement summary."""
     return (
         is_hidden_history_message(message)
         and message.get("content") == SUMMARY_CONTINUATION_TEXT
@@ -28,12 +27,21 @@ class SessionSummary(TypedDict):
     last_active: str
 
 
+RECOVERED_TOOL_BATCH = "_recovered_tool_batch"
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredToolBatch:
+    transcript_boundary: int
+    session_boundary: int
+
+
 @dataclass(frozen=True, slots=True)
 class SessionSummaryCheckpoint:
-    """A replacement summary and the raw transcript boundary it covers."""
-
     summary: str
     transcript_boundary: int
+    recovered_batch: RecoveredToolBatch | None = None
+    replacements: Mapping[str, str] | None = None
 
 
 def session_summary_from_metadata(

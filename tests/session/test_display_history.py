@@ -1,26 +1,31 @@
 from __future__ import annotations
 
+import base64
 import json
-import os
 import sqlite3
 import subprocess
 import sys
 import threading
+import zlib
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 import pytest
+from agent.session_helpers import append_session_history
 
 import nanobot.session.state as state_module
 from nanobot.session.display_history import HistoryFact, HistoryKind
-from nanobot.session.location import SessionLocation
+from nanobot.session.history_graph import (
+    decode_graph,
+    decode_graph_parts,
+    encode_graph,
+    graph_decoding,
+)
 from nanobot.session.manager import SessionManager
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.webui.forking import create_webui_chat_fork
 from nanobot.webui.history import (
-    HISTORY_IMPORT_MARKER,
-    collect_legacy_history,
     fact_from_record,
     record_from_fact,
 )
@@ -32,15 +37,7 @@ def _manager(root: Path) -> SessionManager:
     return SessionManager(root / "workspace", sessions_root=root / "sessions")
 
 
-def _legacy(directory: Path, key: str, records: list[dict]) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{SessionManager.safe_key(key)}.jsonl"
-    path.write_text("".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records), encoding="utf-8")
-    return path
-
-
 async def test_display_history_persistence_context_usage_and_projection(tmp_path: Path):
-    # Latest context usage resets at successful compaction and tracks snapshot vs completed usage.
     compact_dir = tmp_path / "compact"
     compact_sessions = _manager(compact_dir)
     compact_session = await compact_sessions.state.get("websocket:compact")
@@ -52,7 +49,7 @@ async def test_display_history_persistence_context_usage_and_projection(tmp_path
         )
 
     def meter():
-        return compact_sessions.project_history(
+        return compact_sessions._store.project_history(
             compact_session.key, lambda reader: reader.latest_context_usage(compact_session.generation),
         )
 
@@ -68,7 +65,6 @@ async def test_display_history_persistence_context_usage_and_projection(tmp_path
     assert meter() == (220, 1000, False)
     await compact_sessions.state.aclose()
 
-    # Display facts survive reopen without entering model history and project into thread response.
     durable_dir = tmp_path / "durable"
     sessions = _manager(durable_dir)
     session = await sessions.state.get("websocket:durable")
@@ -94,10 +90,10 @@ async def test_display_history_persistence_context_usage_and_projection(tmp_path
     await sessions.state.aclose()
 
     reopened = _manager(durable_dir)
-    assert reopened.project_history(session.key, lambda history: history.all_facts()) == facts
+    assert reopened._store.project_history(session.key, lambda history: history.all_facts()) == facts
     model = reopened.read_session_file(session.key)
     assert [message["content"] for message in model["messages"]] == ["question", "answer"]
-    payload = reopened.project_history(session.key, lambda history: build_webui_thread_response(session.key, history=history))
+    payload = reopened._store.project_history(session.key, lambda history: build_webui_thread_response(session.key, history=history))
     assert payload["completed_turn_ids"] == ["turn-1"]
     terminal = next(event for event in payload["events"] if event["event"] == "turn_end")
     assert terminal["failure_message"] == "model unavailable" and terminal["outcome"] == "failed"
@@ -106,7 +102,6 @@ async def test_display_history_persistence_context_usage_and_projection(tmp_path
     assert next(event for event in payload["events"] if event["event"] == "stream_end")["response_sources"] == facts[3].content["response_sources"]
     await reopened.state.aclose()
 
-    # Message projection adapter round-trips reply_to and agent_ui activity metadata.
     record = {
         "event": "message", "chat_id": "activity", "kind": "progress",
         "text": "Inspecting workspace", "reply_to": "message-1", "created_at_ms": 1000,
@@ -117,7 +112,6 @@ async def test_display_history_persistence_context_usage_and_projection(tmp_path
 
 
 async def test_display_history_generation_and_stream_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # Unbound display append targets the current session after reset.
     unbound_sessions = _manager(tmp_path / "unbound")
     unbound_key = "websocket:current"
     await unbound_sessions.state.get(unbound_key)
@@ -127,7 +121,6 @@ async def test_display_history_generation_and_stream_recording(tmp_path: Path, m
     assert await unbound_sessions.state.project_history(unbound_key, lambda history: list(history.all_facts())) == [unbound_fact]
     await unbound_sessions.state.aclose()
 
-    # Delete and recreate reject writes carrying the previous generation.
     gen_sessions = _manager(tmp_path / "generation")
     gen_key = "websocket:generation"
     first = await gen_sessions.state.get(gen_key)
@@ -147,7 +140,6 @@ async def test_display_history_generation_and_stream_recording(tmp_path: Path, m
     assert await gen_sessions.state.project_history(gen_key, lambda history: history.all_facts()) == []
     await gen_sessions.state.aclose()
 
-    # Stream recorder stores only completed segments, not intermediate deltas.
     stream_sessions = _manager(tmp_path / "stream")
     stream_key = "websocket:stream"
     generation, _ = await stream_sessions.state.open_with_metadata(stream_key, {})
@@ -165,7 +157,6 @@ async def test_display_history_generation_and_stream_recording(tmp_path: Path, m
     assert stream_facts[0].content["text"] == "x" * 8
     await stream_sessions.state.aclose()
 
-    # Large display fact encoding and copying happen off the runtime loop thread.
     large_sessions = _manager(tmp_path / "large")
     large_session = await large_sessions.state.get_header("websocket:large-activity")
     runtime_thread = threading.get_ident()
@@ -194,7 +185,6 @@ async def test_display_history_generation_and_stream_recording(tmp_path: Path, m
 
 
 async def test_fork_atomicity_rollback_crash_safety_and_timestamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # Fork rolls back both model and display histories if display copy fails.
     rollback_sessions = _manager(tmp_path / "rollback")
     rollback_source = await rollback_sessions.state.get("websocket:source")
     rollback_source.add_message("user", "question")
@@ -216,7 +206,7 @@ async def test_fork_atomicity_rollback_crash_safety_and_timestamps(tmp_path: Pat
     assert (await rollback_sessions.state.get(rollback_source.key)).messages == rollback_source.messages
     await rollback_sessions.state.aclose()
 
-    # Real process exit before or after commit never splits fork model and display histories.
+    crash_cases = []
     for committed in (False, True):
         case_dir = tmp_path / f"crash_committed_{committed}"
         case_dir.mkdir()
@@ -248,11 +238,19 @@ async def run():
     os._exit(92)
 asyncio.run(run())
 ''', encoding="utf-8")
-        result = subprocess.run([sys.executable, str(child), str(case_dir), str(committed)], capture_output=True, timeout=15)
-        assert result.returncode == (92 if committed else 91), (committed, result.stderr.decode("utf-8", errors="replace"))
+        proc = subprocess.Popen(
+            [sys.executable, str(child), str(case_dir), str(committed)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        crash_cases.append((committed, case_dir, source, proc))
+
+    for committed, case_dir, source, proc in crash_cases:
+        _, stderr = proc.communicate(timeout=15)
+        assert proc.returncode == (92 if committed else 91), (committed, stderr.decode("utf-8", errors="replace"))
         reopened = _manager(case_dir)
         fork = reopened.read_session_file("websocket:fork")
-        facts = reopened.project_history("websocket:fork", lambda history: history.all_facts())
+        facts = reopened._store.project_history("websocket:fork", lambda history: history.all_facts())
         if committed:
             assert [message["content"] for message in fork["messages"]] == ["question", "answer"]
             assert [fact.kind for fact in facts] == [HistoryKind.INPUT, HistoryKind.ANSWER, HistoryKind.COMPLETION, HistoryKind.FORK_BOUNDARY]
@@ -261,7 +259,6 @@ asyncio.run(run())
         assert reopened.read_session_file(source.key)["messages"] == source.messages
         await reopened.state.aclose()
 
-    # New fork activity uses creation time rather than inherited source history timestamps.
     for stored_display in (False, True):
         case_dir = tmp_path / f"fork_time_{stored_display}"
         sessions = _manager(case_dir)
@@ -289,171 +286,174 @@ asyncio.run(run())
         await sessions.state.aclose()
 
 
-async def test_legacy_import_atomicity_segments_corrupt_and_identity(tmp_path: Path):
-    # Legacy import is atomic, repeatable, leaves backup untouched, and deletion cannot resurrect it.
-    atomic_dir = tmp_path / "atomic"
-    sessions = _manager(atomic_dir)
-    directory = atomic_dir / "legacy"
-    path = _legacy(directory, "websocket:imported", [
-        {"event": "user", "chat_id": "imported", "text": "hello", "created_at_ms": 1000},
-        {"event": "delta", "chat_id": "imported", "text": "an"},
-        {"event": "delta", "chat_id": "imported", "text": "swer"},
-        {"event": "stream_end", "chat_id": "imported"},
-        {"event": "turn_end", "chat_id": "imported"},
-    ])
-    before = path.read_bytes()
-
-    def collect(rows):
-        return collect_legacy_history(rows, directory=directory)
-
-    await sessions.state.migrate_history(HISTORY_IMPORT_MARKER, collect)
-    facts = await sessions.state.project_history("websocket:imported", lambda history: history.all_facts())
-    assert [fact.kind for fact in facts] == [HistoryKind.INPUT, HistoryKind.ANSWER_SEGMENT, HistoryKind.COMPLETION]
-    assert facts[1].content["text"] == "answer"
-    assert path.read_bytes() == before
-    await sessions.state.migrate_history(HISTORY_IMPORT_MARKER, collect)
-    assert await sessions.state.project_history("websocket:imported", lambda history: history.all_facts()) == facts
-    assert await sessions.state.delete("websocket:imported")
-    await sessions.state.aclose()
-    reopened = _manager(atomic_dir)
-    await reopened.state.migrate_history(HISTORY_IMPORT_MARKER, collect)
-    assert await reopened.state.read_metadata("websocket:imported") is None
-    await reopened.state.aclose()
-
-    # Corrupt legacy input rolls back import marker and all records until repaired.
-    corrupt_dir = tmp_path / "corrupt"
-    corrupt_sessions = _manager(corrupt_dir)
-    corrupt_legacy = corrupt_dir / "legacy"
-    _legacy(corrupt_legacy, "websocket:first", [{"event": "user", "chat_id": "first", "text": "safe"}])
-    corrupt = _legacy(corrupt_legacy, "websocket:second", [{"event": "user", "chat_id": "second", "text": "also safe"}])
-    with corrupt.open("a", encoding="utf-8") as handle:
-        handle.write('{"event":\n')
-    with pytest.raises(ValueError, match="cannot import history"):
-        await corrupt_sessions.state.migrate_history(
-            HISTORY_IMPORT_MARKER, lambda rows: collect_legacy_history(rows, directory=corrupt_legacy),
-        )
-    assert await corrupt_sessions.state.list_sessions() == []
-    with closing(sqlite3.connect(corrupt_sessions.sessions_dir / "sessions.sqlite3")) as db:
-        assert db.execute("SELECT value FROM storage_meta WHERE key=?", (HISTORY_IMPORT_MARKER,)).fetchone() is None
-    _legacy(corrupt_legacy, "websocket:second", [{"event": "user", "chat_id": "second", "text": "fixed"}])
-    await corrupt_sessions.state.migrate_history(
-        HISTORY_IMPORT_MARKER, lambda rows: collect_legacy_history(rows, directory=corrupt_legacy),
-    )
-    assert {row["key"] for row in await corrupt_sessions.state.list_sessions()} == {"websocket:first", "websocket:second"}
-    await corrupt_sessions.state.aclose()
-
-    # Segments import in numeric order without trusting a damaged manifest.
-    seg_dir = tmp_path / "segments"
-    seg_sessions = _manager(seg_dir)
-    seg_legacy = seg_dir / "legacy"
-    segments = seg_legacy / "websocket_order.segments"
-    segments.mkdir(parents=True)
-    for number in (2, 1):
-        (segments / f"{number:06}.jsonl").write_text(
-            json.dumps({"event": "message", "chat_id": "order", "text": str(number)}) + "\n", encoding="utf-8",
-        )
-    (segments / "manifest.json").write_text("broken cached manifest", encoding="utf-8")
-    _legacy(seg_legacy, "websocket:order", [{"event": "message", "chat_id": "order", "text": "3"}])
-    await seg_sessions.state.migrate_history(
-        HISTORY_IMPORT_MARKER, lambda rows: collect_legacy_history(rows, directory=seg_legacy),
-    )
-    assert await seg_sessions.state.project_history(
-        "websocket:order", lambda history: [fact.content["text"] for fact in history.all_facts()],
-    ) == ["1", "2", "3"]
-    await seg_sessions.state.aclose()
-
-    # Orphan lossy filename without recorded identity raises ambiguity error.
-    orphan_legacy = tmp_path / "orphan" / "legacy"
-    _legacy(orphan_legacy, "websocket:a_b", [{"event": "message", "text": "unknown whether a_b or a:b"}])
-    with pytest.raises(ValueError, match="ambiguous legacy history identity"):
-        collect_legacy_history([], directory=orphan_legacy)
-
-    # Legacy activity without record timestamps preserves the file mtime.
-    mtime_dir = tmp_path / "mtime"
-    mtime_sessions = _manager(mtime_dir)
-    mtime_session = await mtime_sessions.state.get_header("websocket:old-activity")
-    mtime_legacy = mtime_dir / "legacy"
-    mtime_path = _legacy(mtime_legacy, mtime_session.key, [{
-        "event": "message", "chat_id": "old-activity", "text": "historical display activity",
-    }])
-    os.utime(mtime_path, (1760000000, 1760000000))
-    await mtime_sessions.state.migrate_history(
-        HISTORY_IMPORT_MARKER, lambda rows: collect_legacy_history(rows, directory=mtime_legacy),
-    )
-    rows = list_webui_sessions(mtime_sessions, await mtime_sessions.state.list_metadata())
-    assert datetime.fromisoformat(rows[0]["updated_at"]).timestamp() == 1760000000
-    assert rows[0]["preview"] == "historical display activity"
-    await mtime_sessions.state.aclose()
+def graph(count=5):
+    return {"nodes": [{"path": f"/{n}.md", "name": f"{n}.md", "tokens": 10, "state": "loaded"} for n in range(count)], "edges": []}
 
 
-async def test_legacy_import_multi_workspace_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # Legacy import waits for each unmigrated workspace owner without stealing or mutating sources.
-    wait_dir = tmp_path / "wait_owner"
-    root = wait_dir / "sessions"
-    directory = wait_dir / "webui"
+def test_graph_codec_roundtrip_parts_and_invalid_payloads():
+    system, reads = graph(1), graph(1)
+    system["nodes"][0]["tokens"] = 20
+    reads["nodes"][0]["tokens"] = 7
+    parts = {"kind": "context_graph_parts", "stage": graph(0), "system": system, "reads": reads}
+    fact = fact_from_record({"event": "model_request", "context_graph": parts, "turn_id": "turn"})
+    stored = HistoryFact.decode(fact.encode())
+    assert decode_graph_parts(stored.content["context_graph"]) == parts
+    projected = record_from_fact(stored, "websocket:test")
+    assert projected["context_graph"] == {
+        "nodes": [{"path": "/0.md", "name": "0.md", "tokens": 27, "state": "loaded"}], "edges": [],
+    }
+    copied = HistoryFact.decode(stored.encode())
+    assert record_from_fact(copied, "websocket:fork")["context_graph"] == projected["context_graph"]
+
+    original = graph()
+    fact2 = fact_from_record({"event": "model_request", "context_graph": original})
+    stored2 = json.loads(fact2.encode())
+    assert isinstance(stored2["content"]["context_graph"], str)
+    restored = record_from_fact(HistoryFact.decode(json.dumps(stored2)), "websocket:test")
+    assert restored["context_graph"] == original
+    copied2 = HistoryFact.decode(HistoryFact.decode(fact2.encode()).encode())
+    assert record_from_fact(copied2, "websocket:fork")["context_graph"] == original
+    assert fact2.content["context_graph"] == original
+
+    for value in (
+        "graph-columns-v1:12:12:not-base64",
+        "graph-columns-v1:2:2:" + base64.b64encode(zlib.compress(b"[]" * 1000)).decode(),
+        "zlib-json-v99:anything",
+    ):
+        event = record_from_fact(HistoryFact(HistoryKind.MODEL_REQUEST, {"request_id": "request", "context_graph": value}), "websocket:test")
+        assert event["request_id"] == "request", value
+        assert "context_graph" not in event, value
+
+    for indices in ([0, 99], [True, 0], [0]):
+        raw = json.dumps([[["/0.md", "0.md", 10, "loaded"]], indices]).encode()
+        encoded = f"graph-columns-v1:1000:{len(raw)}:" + base64.b64encode(zlib.compress(raw)).decode()
+        assert decode_graph(encoded) is None, indices
+
+
+def test_graph_decoding_dedup_and_entity_sharing(monkeypatch):
+    import nanobot.session.history_graph as codec
+
+    for compressed in (False, True):
+        with monkeypatch.context() as mp:
+            value = encode_graph(graph()) if compressed else graph()
+            method = "columns" if compressed else "inline"
+            original = getattr(codec.GraphDecoder, method)
+            calls = 0
+
+            def parse(self, *args, _orig=original):
+                nonlocal calls
+                calls += 1
+                return _orig(self, *args)
+
+            mp.setattr(codec.GraphDecoder, method, parse)
+            with graph_decoding():
+                first = decode_graph(value)
+                second = decode_graph(json.loads(json.dumps(value)))
+                assert first is second
+                assert calls == 1
+            first["nodes"].clear()
+            with graph_decoding():
+                assert len(decode_graph(value)["nodes"]) == 5
+                assert calls == 2
+
+    for compressed in (False, True):
+        initial = graph(2)
+        later = graph(3)
+        initial["edges"] = [{"source": "/0.md", "target": "/1.md"}]
+        later["edges"] = [{"source": "/0.md", "target": "/1.md"}, {"source": "/1.md", "target": "/2.md"}]
+        later["nodes"][0]["tokens"] = 20
+        with graph_decoding():
+            first = decode_graph(encode_graph(initial) if compressed else initial)
+            second = decode_graph(encode_graph(later) if compressed else later)
+        assert first == initial and second == later
+        assert first["nodes"][1] is second["nodes"][1]
+        assert first["edges"][0] is second["edges"][0]
+        assert first["nodes"][0] is not second["nodes"][0]
+
+
+def test_graph_byte_limits_and_oversized_rejection(tmp_path, monkeypatch):
     with monkeypatch.context() as mp:
-        mp.setattr("nanobot.webui.history.get_webui_dir", lambda: directory)
-        locations = {}
-        sources = {}
-        for name in ("first", "second"):
-            location = SessionLocation(wait_dir / name, sessions_root=root)
-            locations[name] = location
-            key = f"websocket:{name}"
-            source = location.sessions_dir / f"{SessionLocation.storage_key(key)}.jsonl"
-            source.write_text("\n".join(json.dumps(record) for record in [
-                {"_type": "metadata", "key": key, "metadata": {}},
-                {"role": "user", "content": f"question {name}"},
-            ]) + "\n", encoding="utf-8")
-            display = _legacy(directory, key, [
-                {"event": "user", "chat_id": name, "text": f"question {name}"},
-                {"event": "message", "chat_id": name, "text": f"answer {name}"},
-                {"event": "turn_end", "chat_id": name},
-            ])
-            sources.update({path: path.read_bytes() for path in (source, display)})
+        mp.setattr("nanobot.session.display_history.MAX_HISTORY_FACT_BYTES", 2000)
+        with pytest.raises(ValueError, match="8 MiB"):
+            HistoryFact(HistoryKind.MODEL_REQUEST, {"context_graph": graph(100)}).encode()
+        parts = {"kind": "context_graph_parts", "stage": graph(30), "system": graph(30), "reads": graph(30)}
+        with pytest.raises(ValueError, match="8 MiB"):
+            HistoryFact(HistoryKind.MODEL_REQUEST, {"context_graph": parts}).encode()
 
-        async def initialize(name: str):
-            sessions = SessionManager(wait_dir / name, sessions_root=root)
-            key = f"websocket:{name}"
-            try:
-                await WebUITranscriptRecorder(sessions).initialize()
-                assert [row["key"] for row in await sessions.state.list_sessions()] == [key]
-                session = await sessions.state.read(key)
-                assert session is not None
-                assert session.messages == [{"role": "user", "content": f"question {name}"}]
-                facts = await sessions.state.project_history(key, lambda history: history.all_facts())
-                assert [(fact.kind, fact.content.get("text")) for fact in facts] == [
-                    (HistoryKind.INPUT, f"question {name}"),
-                    (HistoryKind.ANSWER, f"answer {name}"),
-                    (HistoryKind.COMPLETION, None),
-                ]
-            finally:
-                await sessions.state.aclose()
+    with monkeypatch.context() as mp:
+        fact = HistoryFact(HistoryKind.MODEL_REQUEST, {"context_graph": graph(1), "text": "answer" * 20})
+        encoded = fact.encode()
+        raw = json.loads(encoded)
+        assert raw["uncompressed_bytes"] < len(encoded.encode("utf-8")) - 1
+        mp.setattr("nanobot.session.display_history.MAX_HISTORY_FACT_BYTES", len(encoded.encode("utf-8")) - 1)
+        with pytest.raises(ValueError, match="8 MiB"):
+            fact.encode()
 
-        await initialize("second")
-        assert not (locations["first"].sessions_dir / "sessions.sqlite3").exists()
-        await initialize("first")
-        await initialize("second")
-        await initialize("first")
-        assert {path: path.read_bytes() for path in sources} == sources
+    sessions = SessionManager(tmp_path / "workspace", sessions_root=tmp_path / "sessions")
+    key = "websocket:oversized"
+    sessions.get_or_create(key)
+    oversized = graph(1)
+    oversized["nodes"][0]["name"] = "a" * (8 * 1024 * 1024)
+    with pytest.raises(ValueError, match="8 MiB"):
+        append_session_history(sessions, key, [HistoryFact(HistoryKind.MODEL_REQUEST, {"context_graph": oversized})])
+    assert sessions._store.project_history(key, lambda history: list(history.all_facts())) == []
 
-    # Claimed legacy ownership survives deletion and prevents re-import into a new workspace.
-    owned_dir = tmp_path / "owned"
-    owned_root = owned_dir / "sessions"
-    legacy = owned_dir / "webui"
-    legacy.mkdir(parents=True)
-    key = "websocket:owned"
-    (legacy / f"{SessionManager.safe_key(key)}.jsonl").write_text(
-        '{"event":"user","chat_id":"owned","text":"keep ownership"}\n', encoding="utf-8",
-    )
-    first = SessionManager(owned_dir / "first", sessions_root=owned_root)
-    await first.state.migrate_history(HISTORY_IMPORT_MARKER, lambda rows: collect_legacy_history(
-        rows, directory=legacy, namespace=first.sessions_dir,
-    ))
-    await first.state.delete(key)
-    await first.state.aclose()
-    second = SessionManager(owned_dir / "second", sessions_root=owned_root)
-    await second.state.migrate_history(HISTORY_IMPORT_MARKER, lambda rows: collect_legacy_history(
-        rows, directory=legacy, namespace=second.sessions_dir,
-    ))
-    assert await second.state.read(key) is None
-    await second.state.aclose()
+
+async def test_off_loop_graph_compression_and_recorder_batch(tmp_path, monkeypatch):
+    import nanobot.session.history_graph as codec
+    from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
+
+    sessions = SessionManager(tmp_path / "workspace", sessions_root=tmp_path / "sessions")
+    try:
+        with monkeypatch.context() as mp:
+            session = await sessions.state.get("websocket:graph")
+            loop_thread = threading.get_ident()
+            compress = codec._compress
+            calls = []
+
+            def checked_compress(value):
+                calls.append(threading.get_ident())
+                assert calls[-1] != loop_thread
+                return compress(value)
+
+            codec._compress_small.cache_clear()
+            mp.setattr(codec, "_compress", checked_compress)
+            for index in range(3):
+                await sessions.state.append_history(session.key, [
+                    fact_from_record({"event": "user", "text": "Question", "turn_id": str(index)}),
+                    fact_from_record({"event": "model_request", "turn_id": str(index), "request_id": str(index), "run_id": str(index), "sequence": 2, "phase": "completed", "request_usage": {"context_tokens": 10 + index}, "context_graph": graph()}),
+                    fact_from_record({"event": "turn_end", "turn_id": str(index)}),
+                ], expected_generation=session.generation)
+            assert len(calls) == 1
+            payload = await sessions.state.project_history(session.key, lambda history: build_webui_thread_response(session.key, history=history, include_model_requests=True))
+            requests = [event for event in payload["events"] if event["event"] == "model_request"]
+            assert [event["request_id"] for event in requests] == ["0", "1", "2"]
+            assert [event["request_usage"]["context_tokens"] for event in requests] == [10, 11, 12]
+            assert requests[0]["context_graph"] is requests[1]["context_graph"]
+            assert requests[0]["context_graph"] == graph()
+
+        with monkeypatch.context() as mp:
+            session2 = await sessions.state.get("websocket:batch")
+            loop_thread2 = threading.get_ident()
+            encode = HistoryFact.encode
+            encode_calls = []
+
+            def checked_encode(fact):
+                encode_calls.append(fact.kind)
+                assert threading.get_ident() != loop_thread2
+                return encode(fact)
+
+            mp.setattr(HistoryFact, "encode", checked_encode)
+            recorder = WebUITranscriptRecorder(sessions)
+            valid = await recorder.append_many("batch", [
+                {"event": "user", "text": "question"},
+                {"event": "model_request", "request_id": "request", "run_id": "run", "sequence": 1, "phase": "started", "context_graph": graph()},
+                {"event": "message", "text": object()},
+            ], metadata={HISTORY_GENERATION_METADATA_KEY: session2.generation})
+            assert valid is False
+            assert encode_calls == [HistoryKind.INPUT, HistoryKind.MODEL_REQUEST, HistoryKind.ANSWER]
+            records = await sessions.state.project_history(session2.key, lambda history: [record_from_fact(fact, session2.key) for fact in history.all_facts()])
+            assert [record["event"] for record in records] == ["user", "model_request"]
+            assert records[1]["context_graph"] == graph()
+    finally:
+        await sessions.state.aclose()

@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import importlib
 import os
 import re
 import shutil
@@ -10,30 +13,31 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 import typer
-from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
 from nanobot.cli.runtime_config import (
+    _print_config_error,
     _print_model_setup_steps,
     _print_runtime_config_validation_error,
     _provider_setup_error,
+    _validate_session_storage,
 )
-from nanobot.config.schema import Config
 from nanobot.config.selectors import require_home_selectors
-from nanobot.security.network import is_loopback_host
-from nanobot.webui.build import (
-    BuildMode,
-    WebUIBuildError,
-    ensure_webui_bundle,
-    inspect_webui_bundle,
-)
+from nanobot.utils.network_address import local_connect_host, local_url_authority
 
 if TYPE_CHECKING:
+    from filelock import BaseFileLock
+
+    from nanobot.config.schema import Config
     from nanobot.gateway.runtime import GatewayInstance, GatewayRuntime, GatewayWebUI
+    from nanobot.webui.build import BuildMode
 
 __all__ = [
+    "PreparedGatewayProfile",
+    "home_setup_lock",
+    "prepare_local_gateway_profile",
     "_attach_to_background_gateway",
     "_confirm_webui_action",
     "_ensure_local_webui_channel",
@@ -41,7 +45,6 @@ __all__ = [
     "_gateway_health_ready",
     "_gateway_health_url",
     "_gateway_instance_command",
-    "_host_for_local_browser",
     "_launch_browser",
     "_local_http_url",
     "_open_webui_browser",
@@ -69,6 +72,26 @@ console = Console()
 
 _TEXT_ONLY_BROWSERS = frozenset({"elinks", "links", "links2", "lynx", "w3m"})
 
+_LAZY_WEBUI_BUILD_EXPORTS = {
+    "ensure_webui_bundle": ("nanobot.webui.build", "ensure_webui_bundle"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_WEBUI_BUILD_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = target
+    value = getattr(importlib.import_module(module_name), attribute)
+    globals()[name] = value
+    return value
+
+
+def _lazy_webui_build(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
 
 def _launch_browser(url: str) -> bool:
     if sys.platform == "darwin":
@@ -92,20 +115,17 @@ def _launch_unix_browser(url: str) -> bool:
         webbrowser.get()
     except webbrowser.Error:
         return False
-    # get() initializes the stdlib's BROWSER-first ordering. Its public API
-    # exposes only the first controller, so read the complete registered order.
+    # get() initializes BROWSER ordering but only returns the first controller.
     choices: list[str] = getattr(webbrowser, "_tryorder")
     for choice in choices:
         browser = webbrowser.get(choice)
+        # BackgroundBrowser.open inherits stderr, where a failed launcher can echo the login URL.
         if isinstance(browser, webbrowser.GenericBrowser):
-            # gio, xdg-open, and BROWSER command templates inherit this class.
-            # BackgroundBrowser.open only polls once and inherits our stderr.
             command = [browser.name, *(arg.replace("%s", url) for arg in browser.args)]
             sys.audit("webbrowser.open", url)
             if _launch_browser_command(command):
                 return True
         elif browser.open(url, new=2, autoraise=True):
-            # Native Unix controllers already isolate their subprocess output.
             return True
     return False
 
@@ -124,7 +144,6 @@ def _launch_browser_command(command: list[str]) -> bool:
     try:
         return process.wait(timeout=5) == 0
     except subprocess.TimeoutExpired:
-        # A direct browser command can stay alive for the whole browsing session.
         threading.Thread(target=process.wait, daemon=True).start()
         return True
 
@@ -159,7 +178,6 @@ def _text_only_browser_name() -> str | None:
 
 
 def _launch_macos_browser(url: str) -> bool:
-    """Deliver URLs through Launch Services, never a credential-bearing argv."""
     import ctypes
 
     try:
@@ -180,14 +198,10 @@ def _launch_macos_browser(url: str) -> bool:
         if not url_ref:
             return False
         try:
-            # HTTP URLs reach the preferred browser in a GURL Apple event, not
-            # through `open <url>` or a BROWSER command's process arguments.
             return services.LSOpenCFURLRef(url_ref, None) == 0
         finally:
             foundation.CFRelease(url_ref)
     except (OSError, AttributeError, UnicodeError):
-        # Callers may display exception text. Keep URLs out of error output and
-        # never retry with a subprocess/controller that can expose credentials.
         return False
 
 
@@ -213,9 +227,9 @@ def _cli_can_prompt() -> bool:
 
 
 def _webui_build_mode_for_interactive(*, yes: bool = False) -> BuildMode:
-    if yes:
+    if yes or _cli_can_prompt():
         return "auto"
-    return "prompt" if _cli_can_prompt() else "warn"
+    return "warn"
 
 
 def _resolve_webui_config_path(config: str | None) -> Path:
@@ -244,6 +258,8 @@ def _webui_channel_enabled(config: Config) -> bool:
 
 
 def _validate_gateway_startup(config: Config) -> str | None:
+    from pydantic import ValidationError
+
     from nanobot.config.loader import get_config_path
 
     config_path = get_config_path()
@@ -305,20 +321,15 @@ def _prepare_webui_bundle_for_gateway(
     if not webui_static_dist or not _webui_channel_enabled(config):
         return
 
+    from nanobot.webui.build import WebUIBuildError
+
     def _print(message: str) -> None:
         console.print(f"[yellow]{escape(message)}[/yellow]")
 
-    def _confirm(message: str) -> bool:
-        return typer.confirm(message, default=True)
-
+    ensure_bundle = _lazy_webui_build("ensure_webui_bundle")
     try:
-        # Interactive WebUI commands keep source and bundle in lockstep.
-        # Warn-only gateway startup must not block on a frontend build.
-        if mode not in {"skip", "warn"} and inspect_webui_bundle().source_available:
-            mode = "auto"
-        ensure_webui_bundle(
+        ensure_bundle(
             mode=mode,
-            confirm=_confirm if mode == "prompt" else None,
             output=_print,
         )
     except WebUIBuildError as exc:
@@ -329,18 +340,7 @@ def _prepare_webui_bundle_for_gateway(
         raise typer.Exit(1) from exc
 
 
-def _host_for_local_browser(host: str) -> str:
-    if host in {"0.0.0.0", ""}:
-        return "127.0.0.1"
-    if host == "::":
-        return "[::1]"
-    if ":" in host and not host.startswith("["):
-        return f"[{host}]"
-    return host
-
-
 def _ready_home_webui(runtime: "GatewayRuntime", instance: "GatewayInstance") -> "GatewayWebUI | None":
-    """Check the verified owner's selectors again; the gateway may have changed during startup."""
     assert instance.home is not None
     endpoint = runtime.wait_for_home_webui()
     if endpoint is not None:
@@ -350,7 +350,7 @@ def _ready_home_webui(runtime: "GatewayRuntime", instance: "GatewayInstance") ->
 
 
 def _local_http_url(host: str, port: int) -> str:
-    return f"http://{_host_for_local_browser(host)}:{port}"
+    return f"http://{local_url_authority(host, port)}"
 
 
 def _gateway_health_url(host: str, port: int) -> str:
@@ -358,11 +358,12 @@ def _gateway_health_url(host: str, port: int) -> str:
 
 
 def _gateway_health_bind_note(host: str) -> str:
+    from nanobot.security.network import is_loopback_host
+
     return "" if is_loopback_host(host) else f" [dim](listening on {host})[/dim]"
 
 
 def webui_bootstrap_secret(config: Config) -> str:
-    """Return the shared local bootstrap credential for WebUI protocol clients."""
     ws_cfg = _webui_config_dict(config)
     return str(ws_cfg.get("tokenIssueSecret") or ws_cfg.get("token") or "").strip()
 
@@ -456,7 +457,7 @@ def _tcp_endpoint_reachable(host: str, port: int, *, timeout_s: float = 0.25) ->
     import socket
 
     try:
-        with socket.create_connection((host, port), timeout=timeout_s):
+        with socket.create_connection((local_connect_host(host), port), timeout=timeout_s):
             return True
     except OSError:
         return False
@@ -466,15 +467,13 @@ def _gateway_health_ready(
     host: str,
     port: int,
     *,
-    timeout_s: float = 0.4,
     expected_instance_id: str | None = None,
 ) -> bool:
     import http.client
     import json
     from typing import cast
 
-    connect_host = _host_for_local_browser(host).strip("[]")
-    connection = http.client.HTTPConnection(connect_host, port, timeout=timeout_s)
+    connection = http.client.HTTPConnection(local_connect_host(host), port, timeout=0.4)
     try:
         connection.request("GET", "/health")
         response = connection.getresponse()
@@ -601,9 +600,7 @@ def _print_foreground_port_conflict(
             )
 
 
-def _open_webui_browser(url: str, *, wait: bool = True) -> bool:
-    if wait:
-        _wait_for_webui(url)
+def _open_webui_browser(url: str) -> bool:
     text_browser = _text_only_browser_name()
     if text_browser:
         console.print(
@@ -639,7 +636,6 @@ def _print_webui_ready(
     console.print("[bold green]WebUI ready[/bold green]" + (" [dim](development)[/dim]" if dev else ""))
     console.print()
     console.print("Open in your browser:")
-    # Terminal wrapping keeps this one copyable line, including in narrow panes.
     console.print(url, style="cyan", markup=False, highlight=False, soft_wrap=True)
     if webui_bootstrap_secret(config):
         console.print("[dim]This link signs you in. Do not share it.[/dim]")
@@ -813,7 +809,6 @@ def _attach_to_background_gateway(
 
 
 def _nanobot_cli_prefix() -> list[str]:
-    """Return a directly runnable CLI prefix, avoiding bare `nanobot` when off PATH."""
     if shutil.which("nanobot"):
         return ["nanobot"]
     executable = Path(sys.executable)
@@ -851,3 +846,119 @@ def _gateway_instance_command(
         workspace_path = str(Path(workspace).expanduser().resolve(strict=False))
         parts.extend(["--workspace", workspace_path])
     return _format_cli_command(parts)
+
+
+@dataclass(frozen=True)
+class PreparedGatewayProfile:
+    runtime_config: Config
+    created_config: bool
+    provider_error: str | None
+    webui_url: str
+    changed_webui: bool
+
+
+def home_setup_lock(runtime: "GatewayRuntime") -> "BaseFileLock":
+    from filelock import FileLock
+
+    runtime.paths.state_path.parent.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(runtime.paths.state_path) + ".webui.lock")
+
+
+def prepare_local_gateway_profile(
+    config_path: Path,
+    *,
+    workspace: str | None = None,
+    home: Path | None = None,
+    port: int | None = None,
+    persist_workspace: bool = False,
+    yes: bool = True,
+    confirm_create_message: str | None = None,
+    retry_subcommand: str = "webui",
+    warn_bind_scope: bool = False,
+    save_on_provider_error: bool = False,
+    sync_templates_silent: bool = True,
+    sync_templates: Callable[..., Any] | None = None,
+    workspace_resolver: Callable[[str | Path], Path] | None = None,
+) -> PreparedGatewayProfile:
+    import shlex
+
+    from pydantic import ValidationError
+
+    from nanobot.config.errors import ConfigLoadError
+    from nanobot.config.loader import load_config_for_setup, resolve_config_env_vars, save_config
+    from nanobot.config.paths import get_workspace_path
+    from nanobot.utils.helpers import sync_workspace_templates
+
+    if confirm_create_message and not config_path.exists():
+        _confirm_webui_action(confirm_create_message, yes=yes)
+
+    try:
+        setup_config, created_config = load_config_for_setup(config_path)
+    except ConfigLoadError as exc:
+        _print_config_error(exc)
+        raise typer.Exit(1) from exc
+
+    if workspace and persist_workspace:
+        setup_config.agents.defaults.workspace = workspace
+
+    def resolve_for_launch() -> Config:
+        launch_config = setup_config.model_copy(deep=True)
+        if workspace:
+            launch_config.agents.defaults.workspace = workspace
+        return resolve_config_env_vars(launch_config, config_path=config_path)
+
+    try:
+        resolved_setup_config = resolve_for_launch()
+    except ValueError as exc:
+        _print_config_error(exc)
+        raise typer.Exit(1) from exc
+
+    _validate_session_storage(resolved_setup_config, workspace_override=workspace)
+    provider_error = _provider_setup_error(resolved_setup_config)
+
+    try:
+        changed_webui = _ensure_local_webui_channel(
+            setup_config,
+            port=port if home is None else None,
+            yes=yes or created_config,
+        )
+        resolved_webui_config = resolve_for_launch()
+        if warn_bind_scope:
+            _warn_webui_bind_scope(resolved_webui_config)
+        webui_url = _webui_browser_url(resolved_webui_config)
+    except ValidationError as exc:
+        if home is not None:
+            retry_parts = ["nanobot", "--home", str(home), retry_subcommand]
+            if config_path != home / "config.json":
+                retry_parts.extend(["--config", str(config_path)])
+            retry_command = shlex.join(retry_parts)
+        else:
+            retry_command = f'nanobot {retry_subcommand} --config "{config_path}"'
+        _print_runtime_config_validation_error(
+            exc,
+            config_path=config_path,
+            summary="WebUI configuration is invalid.",
+            path_prefix=("channels", "websocket"),
+            retry_command=retry_command,
+        )
+        raise typer.Exit(1) from exc
+    except ValueError as exc:
+        console.print(f"[red]Error: invalid WebUI channel config: {exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    if created_config or changed_webui or persist_workspace or (save_on_provider_error and provider_error):
+        save_config(setup_config, config_path)
+
+    resolve_ws = workspace_resolver if workspace_resolver is not None else get_workspace_path
+    workspace_path = resolve_ws(workspace or setup_config.workspace_path)
+    workspace_path.mkdir(parents=True, exist_ok=True)
+    sync_fn = sync_templates if sync_templates is not None else sync_workspace_templates
+    sync_fn(workspace_path, silent=sync_templates_silent)
+
+    return PreparedGatewayProfile(
+        runtime_config=resolved_webui_config,
+        created_config=created_config,
+        provider_error=provider_error,
+        webui_url=webui_url,
+        changed_webui=changed_webui,
+    )

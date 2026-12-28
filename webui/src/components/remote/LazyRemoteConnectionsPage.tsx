@@ -1,27 +1,48 @@
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { Suspense, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, PlugZapLargeIcon, RefreshCw } from "@/icons";
 import { StartupShell } from "@/components/StartupShell";
 import { SurfaceErrorBoundary } from "@/components/SurfaceErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { hasAnyOverlayMounted, hasOpenDialogSurface } from "@/lib/dom-overlays";
+import { lazyWithPreload } from "@/lib/lazy-with-preload";
 import { cn } from "@/lib/utils";
+import type { RemotePageProps } from "./RemoteConnectionsPage";
 
-const RemoteConnectionsPage = lazy(async () => {
+const RemoteConnectionsPage = lazyWithPreload(async () => {
   const module = await import("./RemoteConnectionsPage");
   return { default: module.RemoteConnectionsPage };
 });
 
-const hiddenSurface = "[hidden], [inert], [aria-hidden='true']";
+export function preloadRemoteConnectionsPage(): Promise<void> {
+  return RemoteConnectionsPage.preload();
+}
 
-export function LazyRemoteConnectionsPage({ hostChromeInset, onBackToChat }: {
-  hostChromeInset?: boolean;
-  onBackToChat: () => void;
-}) {
+const hiddenSurface = "[hidden], [inert], [aria-hidden='true']";
+const editableControl = 'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="combobox"], [role="spinbutton"]';
+const openPopupSelector = '[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]';
+
+function isEditableControl(node: EventTarget | null): boolean {
+  return node instanceof HTMLElement && (node.isContentEditable || Boolean(node.closest(editableControl)));
+}
+
+function hasOpenPopupOrMenu(target: EventTarget | null, active: Element | null): boolean {
+  for (const node of [target, active]) {
+    if (!(node instanceof Element)) continue;
+    if (node.closest(openPopupSelector)
+      || node.closest('[aria-expanded="true"][aria-haspopup]:not([aria-haspopup="false"])')) return true;
+  }
+  for (const node of document.querySelectorAll(openPopupSelector)) {
+    if (node.getAttribute("data-state") !== "closed" && !node.closest(hiddenSurface)) return true;
+  }
+  return false;
+}
+
+export function LazyRemoteConnectionsPage(props: RemotePageProps & { onBackToChat: () => void }) {
+  const { hostChromeInset, onBackToChat } = props;
   const { t } = useTranslation();
   const surface = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    // Move keyboard input out of the remote iframe even before the directory loads.
     const node = surface.current;
     if (node && !node.closest(hiddenSurface) && !node.contains(document.activeElement) && !hasOpenDialogSurface()) {
       node.focus({ preventScroll: true });
@@ -31,11 +52,12 @@ export function LazyRemoteConnectionsPage({ hostChromeInset, onBackToChat }: {
     const leave = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat
         || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || hasAnyOverlayMounted()
+        || isEditableControl(event.target) || isEditableControl(document.activeElement)
+        || hasOpenPopupOrMenu(event.target, document.activeElement)
         || surface.current?.closest(hiddenSurface)) return;
       event.preventDefault();
       onBackToChat();
     };
-    // A selected host stops document key events before they reach window.
     document.addEventListener("keydown", leave);
     return () => document.removeEventListener("keydown", leave);
   }, [onBackToChat]);
@@ -69,7 +91,7 @@ export function LazyRemoteConnectionsPage({ hostChromeInset, onBackToChat }: {
       </div>
     }>
       <Suspense fallback={<StartupShell embedded surface="remote" />}>
-        <RemoteConnectionsPage hostChromeInset={hostChromeInset} />
+        <RemoteConnectionsPage {...props} />
       </Suspense>
     </SurfaceErrorBoundary>
   </div>;

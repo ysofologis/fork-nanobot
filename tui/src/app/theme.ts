@@ -13,6 +13,7 @@ import type { QueuePreviewTheme } from "../composer/queue-preview"
 import type { CommandMenuTheme } from "../menus/command-menu"
 import type { TranscriptTheme } from "../rendering/transcript"
 import type { ContextPanelTheme } from "../views/context-panel"
+import type { ConfigEditorTheme } from "../views/config"
 import type { DiffViewerTheme } from "../views/diff-viewer"
 import type { FooterHintTheme } from "../views/footer-hints"
 import type { RecoveryNoticeTheme } from "../views/recovery-notice"
@@ -55,7 +56,6 @@ export const DARK: Palette = {
   warning: "#F5C451",
   error: "#F87171",
   user: "#EF8E30",
-  // Codex-style turn anchor: 12% white over the reference dark background.
   userBackground: "#2B2C2E",
   warm: "#E9965A",
   cool: "#36B8C7",
@@ -74,15 +74,12 @@ export const LIGHT: Palette = {
   warning: "#A16207",
   error: "#B91C1C",
   user: "#B94D0B",
-  // Codex-style turn anchor: 4% black over the reference light background.
   userBackground: "#F0F0F0",
   warm: "#C2410C",
   cool: "#0F766E",
   selection: { background: RGBA.fromHex("#D4D4D8"), foreground: RGBA.fromHex("#18181B") },
 }
 
-// Until the terminal answers OSC 10/11, its default foreground is the only
-// text color known to match its default background.
 export const TERMINAL: Palette = {
   ...DARK,
   text: RGBA.defaultForeground(),
@@ -180,6 +177,19 @@ export function contextPanelTheme(palette: Palette): ContextPanelTheme {
   }
 }
 
+export function configEditorTheme(palette: Palette): ConfigEditorTheme {
+  return {
+    text: palette.text,
+    muted: palette.muted,
+    faint: palette.faint,
+    accent: palette.accent,
+    success: palette.success,
+    warning: palette.warning,
+    error: palette.error,
+    selectedBackground: palette.userBackground,
+  }
+}
+
 export function usagePanelTheme(palette: Palette): UsagePanelTheme {
   return { ...palette, cached: palette.cool }
 }
@@ -189,7 +199,6 @@ export function diffViewerTheme(palette: Palette, backgroundKnown: boolean): Dif
   return {
     text: palette.text,
     muted: palette.muted,
-    border: palette.border,
     accent: palette.accent,
     success: palette.success,
     error: palette.error,
@@ -227,19 +236,31 @@ export function footerHintTheme(palette: Palette): FooterHintTheme {
   }
 }
 
-export function shimmerStatus(
-  label: string,
+export class StatusShimmer {
+  private paused?: { label: string; suffix: string; palette: Palette; text: StyledText }
+
+  render(label: string, suffix: string, frame: number, palette: Palette): StyledText {
+    const chars = Array.from(label)
+    const position = frame % (chars.length + SHIMMER_PAUSE)
+    const band = palette === TERMINAL ? TERMINAL_SHIMMER_BAND : SHIMMER_BAND - 1
+    if (position < chars.length + band) return shimmerFrame(chars, suffix, position, palette)
+
+    // OpenTUI skips redraws when the StyledText instance is unchanged.
+    const last = this.paused
+    if (last && last.label === label && last.suffix === suffix && last.palette === palette) return last.text
+    const text = shimmerFrame(chars, suffix, position, palette)
+    this.paused = { label, suffix, palette, text }
+    return text
+  }
+}
+
+function shimmerFrame(
+  chars: string[],
   suffix: string,
-  frame: number,
+  position: number,
   palette: Palette,
 ): StyledText {
-  const chars = Array.from(label)
-  // Sweep immediately, then leave a quiet pause before repeating. The text
-  // keeps a constant width throughout, so the footer never jitters.
-  const position = frame % (chars.length + SHIMMER_PAUSE)
   if (palette === TERMINAL) {
-    // Terminal-default colors cannot be interpolated without guessing the
-    // terminal theme, so move a bold band while preserving native color intent.
     const foreground = parseColor(palette.text)
     const chunks: TextChunk[] = chars.map((text, index) => ({
       __isChunk: true,

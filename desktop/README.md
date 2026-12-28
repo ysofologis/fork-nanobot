@@ -1,103 +1,95 @@
-# nanobot Desktop
+# nanobot desktop
 
-Mac-first desktop app for running nanobot locally with the same product UI as the browser WebUI.
+[简体中文](README.zh-CN.md)
 
-For users, the desktop app is a local wrapper around nanobot: it starts the engine for you, keeps config and chat state in the platform app data directory, and uses the shared WebUI for chat, settings, apps, skills, and workspace selection.
+nanobot desktop runs the [Python gateway](../nanobot/) on your computer and opens
+the [shared WebUI](../webui/) in a native window. It uses the system web view.
+There is no second frontend or bundled Chromium.
 
-For contributors, this folder is a native host shell. It reuses the root WebUI build at `nanobot/web/dist`; it does not copy or fork `webui/src`. Electron owns the local engine lifecycle, exposes `window.nanobotHost` to the renderer, serves the `nanobot-app://` app protocol, and proxies `/api/*` plus `/webui/bootstrap` to a private Unix socket `nanobot desktop-gateway` process.
+- [macOS 13+](macos/) (Apple silicon or Intel) uses AppKit and WKWebView. The gateway keeps running after you close the window. Click the Dock icon to return to your draft.
+- [Windows 10/11](windows/) (x64) uses WinForms and WebView2. When you close the window, the gateway keeps running. Reopen the window from the system tray.
+- [Linux](linux/) (glibc x64 or ARM64) uses GTK 4 and WebKitGTK. Closing the window quits the app and stops its gateway.
 
-## What To Read
+## Build
 
-- Using or trying the app from source: start with the development commands below.
-- Changing desktop behavior: read [`docs/development.md`](docs/development.md).
-- Adding native host capabilities: read [`docs/host-contract.md`](docs/host-contract.md).
-- Keeping browser WebUI and desktop aligned: read [`docs/webui-sync.md`](docs/webui-sync.md).
+Run the commands for **one platform** from `desktop/`. You need Git, Python 3.11+
+and Bun 1.3.13. The first build downloads dependencies. It does not publish anything.
 
-## Development
+`--local` selects the current **commit** for the gateway and WebUI. Commit changes
+to either before running it. Native host edits build from the working tree.
+To use a different core, replace `--local` with `main`, a release tag or a full commit SHA.
 
-This section is for contributors working from a source checkout.
+### macOS
 
-```sh
-cd desktop
-bun run dev:webui
+Install the Xcode Command Line Tools. For Intel, set `mac_target` to `macos-x64`.
+To build and test the app without a disk image:
+
+```bash
+mac_target=macos-arm64
+python3 scripts/prepare_core.py --local
+SKIP_DMG=1 scripts/macos/build.sh \
+  "$mac_target"
+scripts/macos/smoke.sh "$mac_target"
 ```
 
-In another terminal:
+The app is in `artifacts/macos/<target>/Nanobot.app`. To create a DMG, omit
+`SKIP_DMG=1` and run `scripts/macos/verify-artifacts.sh "$mac_target"` after the build.
+To install, drag the app to Applications before opening it.
 
-```sh
-cd desktop
-bun run dev:app
+### Windows
+
+Use PowerShell 7 with the .NET 8 SDK, `python` and `curl` on PATH.
+
+```powershell
+python scripts/prepare_core.py --local
+.\scripts\validate-release.ps1
+.\scripts\fetch-nsis.ps1
+.\scripts\build.ps1
 ```
 
-`dev:app` points Electron at the Vite dev server so WebUI changes hot reload. For source checkouts, the app uses `python3` by default and injects the repo root into `PYTHONPATH`. Packaged builds look for a bundled interpreter at `Resources/nanobot-engine/bin/python3`.
+The [installer](installer/) in `dist/` includes Python and its dependencies.
+Setup and repair work offline. The system must have the WebView2 Runtime.
 
-## Engine Bundle
+### Linux
 
-Release builds prepare `resources/nanobot-engine/` from a macOS `python-build-standalone` archive before running `electron-builder`. By default the script discovers the latest `astral-sh/python-build-standalone` CPython 3.12 `install_only` asset for the requested architecture.
+Install the [GTK dependencies and pinned uv](docs/development.md#build-the-core-on-linux).
+Use the system `python3` for the host. The gateway has its own Python environment.
 
-```sh
-cd desktop
-bun run make:mac:arm64
-bun run make:mac:x64
+```bash
+python3 scripts/prepare_core.py --local
+python3 scripts/build_linux.py
 ```
 
-Useful overrides:
+Run `artifacts/linux-x64/stable/nanobot` (use `linux-arm64` on ARM64).
+For a Debian package, add `--deb` to the build command.
 
-- `NANOBOT_DESKTOP_ARCH=arm64|x64`
-- `NANOBOT_DESKTOP_PYTHON_VERSION=3.12`
-- `PYTHON_STANDALONE_RELEASE=20260510`
-- `PYTHON_STANDALONE_TARBALL=/path/to/archive.tar.gz`
-- `PYTHON_STANDALONE_URL=https://.../cpython-...tar.gz`
-- `NANOBOT_WHEELHOUSE=/path/to/wheels` to install from a locked wheelhouse
+## Editions and data
 
-The script installs the current checkout's `nanobot-ai[api]` into the bundled runtime and writes `nanobot-engine.json` for diagnostics.
+The commands above build the regular app. [Build the black-and-gold beta or both
+editions](docs/development.md#build-channels) from the same [core lock](docs/development.md#release-inputs).
+Use separate checkouts for concurrent builds.
 
-## Updating Builds
+Only beta offers [Update to main…](docs/beta-main-updates.md). It builds the
+current `main` **core and WebUI** locally after CI passes. It needs Bun and network
+access. To update the native host, install a new desktop build. Do not run
+`pip` or `uv` against the app's private Python environment.
 
-The native host does not copy the WebUI source or fork the Python agent code. A release bundle is assembled from the current repository state:
+Each edition has its own profile. Desktop does not modify your shell or
+automatically import data from `~/.nanobot`. To copy chats or model settings
+(including API keys), choose **Settings → System → Local data** in the desktop
+window and select a trusted source.
 
-1. Build the shared WebUI:
+- **macOS:** `Nanobot/data` or `NanobotBeta/data` under `~/Library/Application Support/`.
+- **Windows:** `data` in the installation directory for that edition. Uninstall keeps it by default.
+- **Linux:** `ai.nanobot.Desktop` or `ai.nanobot.Desktop.Beta` under the XDG data directory.
 
-   ```sh
-   bun run build --prefix webui
-   ```
+## Contributing
 
-   `electron-builder` packages the resulting `nanobot/web/dist` directory as `Resources/nanobot-webui`.
+Keep window behavior and OS integration in the [native hosts](docs/host-contract.md),
+agent behavior and permissions in the gateway, and shared controls in the WebUI.
+[Build scripts](scripts/) use the tool versions in [release.json](release.json).
 
-2. Prepare the bundled Python engine:
-
-   ```sh
-   cd desktop
-   NANOBOT_DESKTOP_ARCH=arm64 bun run prepare-engine
-   ```
-
-   The script installs the current checkout's `nanobot-ai[api]` package into `resources/nanobot-engine/`, so agent, provider, tool, WebSocket, and config changes flow into the next desktop build automatically.
-
-3. Build the desktop app and DMG:
-
-   ```sh
-   bun run make:mac:arm64
-   bun run make:mac:x64
-   ```
-
-User data is not stored in the app bundle. Config, sessions, logs, workspace state, and the default workspace remain under the platform app data directory, so updating the app replaces code without overwriting local user state.
-
-## Runtime Contract
-
-- User data lives under Electron's platform app data directory. In development this is usually `~/Library/Application Support/@nanobot/desktop/` on macOS; packaged builds use the packaged app name.
-- Fresh installs start the private engine directly. The Python desktop gateway creates the first `config.json` with defaults, then shared WebUI settings own provider, model, and credential setup.
-- The gateway listens on a per-user Unix socket in the app data directory and uses a transient secret.
-- The gateway starts with only the WebSocket local channel enabled and does not serve the WebUI static bundle.
-- The renderer loads assets through `nanobot-app://app/...`; browser users cannot open the native UI from a localhost port.
-- WebSocket traffic uses the generic `nanobot-host://engine/...` URL, is bridged over Electron IPC, and still uses the short-lived token minted by `/webui/bootstrap`.
-- Host IPC only accepts the trusted app origin, and socket bridging only accepts the `nanobot-host://engine/...` scheme.
-- Native WebUI responses include a restrictive Content Security Policy.
-- WebUI talks only to the generic `window.nanobotHost` contract. Product-specific native behavior stays in this folder.
-
-Generated release artifacts, node modules, and bundled runtimes remain ignored so the tracked desktop package stays source-only.
-
-See also:
-
-- [`docs/development.md`](docs/development.md)
-- [`docs/host-contract.md`](docs/host-contract.md)
-- [`docs/webui-sync.md`](docs/webui-sync.md)
+Run the [local checks](docs/development.md#local-checks) for your change.
+See [local profiles](docs/local-instance-coexistence.md) and [terminal access](docs/terminal-access.md)
+to test with a separate CLI. Only macOS and Windows support terminal attachment.
+Complete the [distribution checks](docs/development.md#distribution-checks) before sharing a build.

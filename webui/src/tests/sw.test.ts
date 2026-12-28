@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Vitest runs with the webui/ directory as the working directory.
 const SW_SCRIPT = readFileSync(resolve(process.cwd(), "public/sw.js"), "utf8");
 
 const ORIGIN = "https://nanobot.test";
@@ -274,11 +273,15 @@ describe("service worker", () => {
 
   it("precaches shell assets on install and prunes stale caches and unreferenced entries on activate", async () => {
     const sw = loadSw();
+    const html = readFileSync(resolve(process.cwd(), "index.html"), "utf8");
+    const document = new DOMParser().parseFromString(html, "text/html");
+    const manifest = document.querySelector('link[rel="manifest"]')!.getAttribute("href")!;
+    const manifestUrl = new URL(manifest, ORIGIN).href;
 
     await sw.fire("install");
     expect(sw.skipWaitingMock).toHaveBeenCalledTimes(1);
     expect(sw.store.entries.has(`${ORIGIN}/`)).toBe(true);
-    expect(sw.store.entries.has(`${ORIGIN}/manifest.json`)).toBe(true);
+    expect(sw.store.entries.has(manifestUrl)).toBe(true);
     expect(sw.store.entries.has(`${ORIGIN}/asset-manifest.json`)).toBe(true);
 
     await sw.store.put(`${ORIGIN}/`, indexHtml(["/assets/index-v2.js", "/assets/index-v2.css"]));
@@ -299,7 +302,7 @@ describe("service worker", () => {
     expect(sw.deletedCacheNames).toEqual(["nanobot-static-v1", "nanobot-icons-v0"]);
     expect(sw.claimMock).toHaveBeenCalledTimes(1);
     expect(sw.store.entries.has(`${ORIGIN}/`)).toBe(true);
-    expect(sw.store.entries.has(`${ORIGIN}/manifest.json`)).toBe(true);
+    expect(sw.store.entries.has(manifestUrl)).toBe(true);
     expect(sw.store.entries.has(`${ORIGIN}/asset-manifest.json`)).toBe(true);
     expect(sw.store.entries.has(`${ORIGIN}/assets/index-v2.js`)).toBe(true);
     expect(sw.store.entries.has(`${ORIGIN}/assets/index-v2.css`)).toBe(true);

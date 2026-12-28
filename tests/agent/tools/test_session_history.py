@@ -13,19 +13,30 @@ from datetime import datetime
 
 import pytest
 
+from agent.session_helpers import append_transcript_object
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.sessions import ReadSessionTool, SearchSessionsTool
 from nanobot.runtime_context import RuntimeContextBlock, append_runtime_context
+from nanobot.session import display_history
 from nanobot.session.automation_spec import AUTOMATION_HISTORY_META
 from nanobot.session.history import SessionHistoryReader
 from nanobot.session.manager import SessionManager
 from nanobot.session.types import SessionType
-from nanobot.webui.transcript import append_transcript_object
+
+
+def _search(
+    reader: SessionHistoryReader,
+    query: str,
+    limit: int,
+    *,
+    exclude_session_key: str | None = None,
+):
+    _, matches = reader._start_search(query, limit, exclude_session_key, None)
+    return [match for _, _, match in matches]
 
 
 @pytest.mark.asyncio
 async def test_session_tools_search_and_read_full_compacted_and_canonical_history(tmp_path, monkeypatch):
-    # Full and compacted sessions both expose older matches across search and read tools.
     for compacted in (False, True):
         for tool_name in ("search", "read"):
             case_dir = tmp_path / f"full_{compacted}_{tool_name}"
@@ -69,56 +80,48 @@ async def test_session_tools_search_and_read_full_compacted_and_canonical_histor
             assert [item["content"] for item in matches] == [f"launch decision {i}" for i in expected]
             assert [item["message_index"] for item in matches] == [i * 2 for i in expected]
 
-    # Tools query canonical session records only (ignoring display-only transcripts) without mutating files.
     for state in ("canonical", "transcript", "mixed"):
         case_dir = tmp_path / f"canonical_{state}"
         case_dir.mkdir()
-        webui_dir = case_dir / "webui"
         manager = SessionManager(case_dir)
         try:
-            with monkeypatch.context() as mp:
-                mp.setattr("nanobot.webui.history.get_webui_dir", lambda _d=webui_dir: _d)
-                key = "websocket:history"
-                if state != "transcript":
-                    session = manager.get_or_create(key)
-                    session.metadata["title"] = "Project notes"
-                    session.add_message("user", "canonical needle")
-                    manager.save(session)
-                if state != "canonical":
-                    append_transcript_object(key, {
-                        "event": "user", "chat_id": "history", "text": "display-only needle",
-                    }, sessions=manager)
-                    append_transcript_object(key, {"event": "turn_end", "chat_id": "history"}, sessions=manager)
+            key = "websocket:history"
+            if state != "transcript":
+                session = manager.get_or_create(key)
+                session.metadata["title"] = "Project notes"
+                session.add_message("user", "canonical needle")
+                manager.save(session)
+            if state != "canonical":
+                append_transcript_object(key, {
+                    "event": "user", "chat_id": "history", "text": "display-only needle",
+                }, sessions=manager)
+                append_transcript_object(key, {"event": "turn_end", "chat_id": "history"}, sessions=manager)
 
-                def durable_files(_manager=manager, _webui_dir=webui_dir):
-                    return {
-                        path: path.read_bytes()
-                        for root in (_manager.sessions_dir, _webui_dir)
-                        for path in root.rglob("*.jsonl")
-                    }
+            def snapshot(manager=manager, key=key):
+                record = manager.read_session_file(key)
+                return record and record["messages"], manager._store.project_history(key, lambda history: history.all_facts())
 
-                original = durable_files()
-                for _ in range(2):
-                    with request_context(RequestContext(
-                        channel="websocket", chat_id="current", session_key="websocket:current",
-                    )):
-                        search = json.loads(await SearchSessionsTool(manager).execute(query="needle"))
-                        read = await ReadSessionTool(manager).execute(session_key=key, query="needle")
-                        display_search = json.loads(await SearchSessionsTool(manager).execute(query="display-only"))
-                    if state == "transcript":
-                        assert search["results"] == []
-                        assert json.loads(read)["messages"] == []
-                    else:
-                        assert [row["session_key"] for row in search["results"]] == [key]
-                        assert search["results"][0]["excerpts"][0]["content"] == "canonical needle"
-                        assert [item["content"] for item in json.loads(read)["messages"]] == ["canonical needle"]
-                    assert display_search["results"] == []
-                    assert durable_files() == original
+            original = snapshot()
+            for _ in range(2):
+                with request_context(RequestContext(
+                    channel="websocket", chat_id="current", session_key="websocket:current",
+                )):
+                    search = json.loads(await SearchSessionsTool(manager).execute(query="needle"))
+                    read = await ReadSessionTool(manager).execute(session_key=key, query="needle")
+                    display_search = json.loads(await SearchSessionsTool(manager).execute(query="display-only"))
+                if state == "transcript":
+                    assert search["results"] == []
+                    assert json.loads(read)["messages"] == []
+                else:
+                    assert [row["session_key"] for row in search["results"]] == [key]
+                    assert search["results"][0]["excerpts"][0]["content"] == "canonical needle"
+                    assert [item["content"] for item in json.loads(read)["messages"]] == ["canonical needle"]
+                assert display_search["results"] == []
+                assert snapshot() == original
         finally:
             if manager._state is not None:
                 await manager.state.aclose()
 
-    # Archived history streams visible messages with Unicode casefold, original indices, and private/automation redaction.
     archived_dir = tmp_path / "archived"
     archived_dir.mkdir()
     manager = SessionManager(archived_dir)
@@ -179,9 +182,6 @@ async def test_session_tools_search_and_read_full_compacted_and_canonical_histor
 
 
 def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path, monkeypatch):
-    from nanobot.session import sqlite_store
-
-    # Ranking, visibility filtering, and exclusion remain snapshot-based.
     ranking_dir = tmp_path / "ranking"
     ranking_dir.mkdir()
     manager = SessionManager(ranking_dir)
@@ -204,10 +204,10 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
         manager.save(session)
 
     reader = SessionHistoryReader(manager)
-    assert [match["session_key"] for match in reader.search("STRASSE", limit=3)] == [
+    assert [match["session_key"] for match in _search(reader, "STRASSE", limit=3)] == [
         "sdk:exact-new", "sdk:exact-old", "sdk:prefix",
     ]
-    matches = reader.search("STRASSE", limit=5, exclude_session_key="sdk:exact-old")
+    matches = _search(reader, "STRASSE", limit=5, exclude_session_key="sdk:exact-old")
     assert [match["session_key"] for match in matches] == [
         "sdk:exact-new", "sdk:prefix", "sdk:substring", "sdk:body",
     ]
@@ -216,10 +216,9 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
     assert matches[-1]["updated_at"] == "2025-01-01T00:00:00"
     assert reader.read("sdk:private", query="", limit=8) is None
     assert reader.read("sdk:unknown", query="", limit=8) is None
-    assert len(reader.search("", limit=2)) == 2
-    assert reader.search("unmatched", limit=5) == []
+    assert len(_search(reader, "", limit=2)) == 2
+    assert _search(reader, "unmatched", limit=5) == []
 
-    # Search never mixes visibility, title, and messages across concurrent saves.
     consistency_dir = tmp_path / "search_consistency"
     consistency_dir.mkdir()
     manager = SessionManager(consistency_dir)
@@ -243,15 +242,12 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
     with monkeypatch.context() as mp:
         mp.setattr(manager, "list_sessions", list_then_commit)
         reader = SessionHistoryReader(manager)
-        matches = reader.search("needle", limit=5)
-        # A search may omit the now-private session rather than pinning one global
-        # snapshot; if it returns a match, it must not combine the two versions.
+        matches = _search(reader, "needle", limit=5)
         assert [(match["title"], match["updated_at"], match["messages"][0]["content"]) for match in matches] in (
             [], [("Notes", "2024-01-01T00:00:00", "old needle")],
         )
         assert reader.read(session.key, query="", limit=8) is None
 
-    # Read uses a single snapshot for both header and messages.
     read_snap_dir = tmp_path / "read_snapshot"
     read_snap_dir.mkdir()
     manager = SessionManager(read_snap_dir)
@@ -275,7 +271,6 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
         assert match["title"] == "old title"
         assert [message["content"] for message in match["messages"]] == ["old message"]
 
-    # Read decodes only as many rows as needed to satisfy the limit.
     decode_dir = tmp_path / "lazy_decode"
     decode_dir.mkdir()
     manager = SessionManager(decode_dir)
@@ -288,7 +283,7 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
         "role": "user", "content": "hidden", "_marker": "history-row", "_hidden_history": True,
     })
     manager.save(session)
-    original_object = sqlite_store._object
+    original_object = display_history.decode_object
     decoded_rows = []
 
     def count_rows(raw):
@@ -298,7 +293,7 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
         return result
 
     with monkeypatch.context() as mp:
-        mp.setattr(sqlite_store, "_object", count_rows)
+        mp.setattr(display_history, "decode_object", count_rows)
         reader = SessionHistoryReader(manager)
         result = reader.read(session.key, query="", limit=8)
         assert [message["message_index"] for message in result["messages"]] == list(range(92, 100))
@@ -309,7 +304,6 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
         assert result["messages"] == []
         assert len(decoded_rows) == 101
 
-    # Search preserves recency ordering when a title changes during body scan.
     recency_dir = tmp_path / "recency"
     recency_dir.mkdir()
     manager = SessionManager(recency_dir)
@@ -335,7 +329,7 @@ def test_session_reader_ranking_visibility_snapshots_and_lazy_decoding(tmp_path,
 
     with monkeypatch.context() as mp:
         mp.setattr(reader, "read", change_before_read)
-        assert [match["session_key"] for match in reader.search("needle", limit=5)] == [
+        assert [match["session_key"] for match in _search(reader, "needle", limit=5)] == [
             newer.key, older.key,
         ]
 
@@ -379,9 +373,6 @@ async def test_session_tool_memory_is_bounded_for_long_persisted_history(tmp_pat
 
 @pytest.mark.asyncio
 async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_path, monkeypatch):
-    from nanobot.session import sqlite_store
-
-    # 1. Queued history tool cancels without starting a database transaction.
     for tool_name in ("read", "search"):
         case_dir = tmp_path / f"queued_{tool_name}"
         case_dir.mkdir()
@@ -444,7 +435,6 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
             finally:
                 release.set()
                 await blocker
-                # A fence ensures any previously queued worker has actually been dequeued.
                 await loop.run_in_executor(None, lambda: None)
                 if task is not None:
                     with suppress(asyncio.CancelledError):
@@ -455,7 +445,6 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
                     await manager.state.aclose()
         assert not transaction.is_set(), "cancelled queued work entered the database after return"
 
-    # 2. Cancelled in-flight history scan exits promptly and releases its WAL snapshot.
     for tool_name in ("read", "search", "search-refill"):
         case_dir = tmp_path / f"scan_{tool_name}"
         case_dir.mkdir()
@@ -476,7 +465,7 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
         db.execute("PRAGMA wal_autocheckpoint=0")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         entered, release, done = threading.Event(), threading.Event(), threading.Event()
-        original_object = sqlite_store._object
+        original_object = display_history.decode_object
 
         def slow_rows(raw, _original=original_object, _entered=entered, _release=release):
             result = _original(raw)
@@ -488,7 +477,7 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
             return result
 
         with monkeypatch.context() as mp:
-            mp.setattr(sqlite_store, "_object", slow_rows)
+            mp.setattr(display_history, "decode_object", slow_rows)
             tool = ReadSessionTool(manager) if tool_name == "read" else SearchSessionsTool(manager)
             if tool_name == "search-refill":
                 lookup = tool._handles.alist_all_by_key
@@ -517,11 +506,11 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
                 assert await asyncio.to_thread(entered.wait, 5)
                 db.execute("UPDATE sessions SET title='while scanning' WHERE key=?", (key,))
                 _, frames, checkpointed = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                assert frames > checkpointed  # The paused reader really holds the older snapshot.
+                assert frames > checkpointed
                 task.cancel()
                 await asyncio.sleep(0)
                 assert not task.done(), "cancellation returned while the reader still held a snapshot"
-                task.cancel()  # A second stop must not detach the already-started reader.
+                task.cancel()
                 await asyncio.sleep(0)
                 assert not task.done()
                 release.set()
@@ -537,7 +526,6 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
                 if manager._state is not None:
                     await manager.state.aclose()
 
-    # 3. Cancelled running reader preserves unexpected worker failure as __cause__.
     fail_dir = tmp_path / "worker_error"
     fail_dir.mkdir()
     manager = SessionManager(fail_dir)
@@ -545,7 +533,7 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
     session.messages = [{"role": "user", "content": "needle", "_marker": "failing-row"}]
     manager.save(session)
     entered, release = threading.Event(), threading.Event()
-    original = sqlite_store._object
+    original = display_history.decode_object
 
     def fail_row(raw):
         record = original(raw)
@@ -556,7 +544,7 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
         return record
 
     with monkeypatch.context() as mp:
-        mp.setattr(sqlite_store, "_object", fail_row)
+        mp.setattr(display_history, "decode_object", fail_row)
         task = asyncio.create_task(ReadSessionTool(manager).execute(session_key=session.key))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
@@ -579,7 +567,6 @@ async def test_history_tool_cancellation_queued_scanning_and_worker_errors(tmp_p
 
 @pytest.mark.asyncio
 async def test_concurrent_mutations_preserve_snapshot_isolation_without_global_lock(tmp_path, monkeypatch):
-    # 1. Search during reset or delete+recreate never mixes old header with new body.
     for change in ("reset", "recreate"):
         case_dir = tmp_path / f"replace_{change}"
         case_dir.mkdir()
@@ -624,7 +611,6 @@ async def test_concurrent_mutations_preserve_snapshot_isolation_without_global_l
                 if manager._state is not None:
                     await manager.state.aclose()
 
-    # 2. Read during reset does not return old history whether addressed by key or @handle.
     for by_handle in (False, True):
         case_dir = tmp_path / f"read_reset_{by_handle}"
         case_dir.mkdir()
@@ -661,7 +647,6 @@ async def test_concurrent_mutations_preserve_snapshot_isolation_without_global_l
                 await writer.state.aclose()
                 await manager.state.aclose()
 
-    # 3. Search does not hold a global WAL snapshot across histories.
     global_dir = tmp_path / "no_global_snapshot"
     global_dir.mkdir()
     manager = SessionManager(global_dir)

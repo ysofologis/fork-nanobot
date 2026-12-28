@@ -7,7 +7,7 @@ import { ClientProvider } from "@/providers/ClientProvider";
 import type { SettingsPayload } from "@/lib/types";
 import type { NanobotClient } from "@/lib/nanobot-client";
 
-export { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+export { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 export const requestMutationMock = vi.fn();
 
@@ -36,7 +36,6 @@ export function settingsPayload(): SettingsPayload {
     },
     model_presets: [{
       name: "primary",
-      label: "Primary",
       active: true,
       is_default: false,
       model: "openai/gpt-4o",
@@ -86,10 +85,6 @@ export function settingsPayload(): SettingsPayload {
       workspace_path: "/tmp/workspace",
       gateway_host: "127.0.0.1",
       gateway_port: 18790,
-      heartbeat: {
-        enabled: true,
-        interval_s: 1800,
-      },
       dream: {
         schedule: "every 2h",
       },

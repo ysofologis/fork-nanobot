@@ -50,7 +50,6 @@ _WEEKLY_CACHE_TTL_SECONDS = 300
 _SKILLHUB_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 _SKILLHUB_MAX_UNPACKED_BYTES = 100 * 1024 * 1024
 _SKILLHUB_MAX_FILES = 1_000
-# The skills CLI's OpenClaw adapter copies into <workspace>/skills, nanobot's layout too.
 _CLI_AGENT = "openclaw"
 _ORIGIN_FILE = ".nanobot-origin.json"
 _weekly_cache: dict[tuple[str, str], list[int]] = {}
@@ -63,8 +62,6 @@ def _response_json_object(response: httpx.Response) -> dict[str, Any] | None:
 
 
 class SkillsMarketplaceError(Exception):
-    """A safe error that can be returned to the WebUI."""
-
     def __init__(self, message: str, *, status: int = 400) -> None:
         super().__init__(message)
         self.message = message
@@ -72,26 +69,23 @@ class SkillsMarketplaceError(Exception):
 
 
 def skills_install_supported() -> bool:
-    """Return whether the official skills CLI can be launched."""
     return shutil.which("npx") is not None
 
 
 async def trending_marketplace_skills(
     workspace_path: Path,
     *,
-    limit: int = 8,
     provider: str = _PROVIDER_ALL,
 ) -> dict[str, Any]:
-    """Return provider-aware marketplace rankings without mixing metric semantics."""
     selected = _valid_provider(provider)
     if selected == _PROVIDER_SKILLHUB:
-        return await _trending_skillhub_skills(workspace_path, limit=limit)
+        return await _trending_skillhub_skills(workspace_path)
     if selected == _PROVIDER_SKILLS_SH:
-        return await _trending_skills_sh_skills(workspace_path, limit=limit)
+        return await _trending_skills_sh_skills(workspace_path)
 
     results = await asyncio.gather(
-        _trending_skills_sh_skills(workspace_path, limit=limit),
-        _trending_skillhub_skills(workspace_path, limit=limit),
+        _trending_skills_sh_skills(workspace_path),
+        _trending_skillhub_skills(workspace_path),
         return_exceptions=True,
     )
     payloads = [result for result in results if isinstance(result, dict)]
@@ -115,8 +109,6 @@ async def trending_marketplace_skills(
 
 async def _trending_skills_sh_skills(
     workspace_path: Path,
-    *,
-    limit: int,
 ) -> dict[str, Any]:
     try:
         async with _skills_client() as client:
@@ -145,7 +137,7 @@ async def _trending_skills_sh_skills(
             continue
         seen_sources.add(source)
         skills.append(skill)
-        if len(skills) >= min(max(limit, 1), 20):
+        if len(skills) >= 8:
             break
 
     return {
@@ -160,25 +152,23 @@ async def search_marketplace_skills(
     query: str,
     workspace_path: Path,
     *,
-    limit: int = 20,
     provider: str = _PROVIDER_ALL,
 ) -> dict[str, Any]:
-    """Search one or all catalogs and annotate locally installed results."""
     normalized = " ".join(query.split())
-    if len(normalized) < 2:
+    if not normalized or (len(normalized) < 2 and normalized.isascii()):
         raise SkillsMarketplaceError("search query must contain at least 2 characters")
     if len(normalized) > 100:
         raise SkillsMarketplaceError("search query is too long")
 
     selected = _valid_provider(provider)
     if selected == _PROVIDER_SKILLHUB:
-        return await _search_skillhub_skills(normalized, workspace_path, limit=limit)
+        return await _search_skillhub_skills(normalized, workspace_path)
     if selected == _PROVIDER_SKILLS_SH:
-        return await _search_skills_sh_skills(normalized, workspace_path, limit=limit)
+        return await _search_skills_sh_skills(normalized, workspace_path)
 
     results = await asyncio.gather(
-        _search_skills_sh_skills(normalized, workspace_path, limit=limit),
-        _search_skillhub_skills(normalized, workspace_path, limit=limit),
+        _search_skills_sh_skills(normalized, workspace_path),
+        _search_skillhub_skills(normalized, workspace_path),
         return_exceptions=True,
     )
     payloads = [result for result in results if isinstance(result, dict)]
@@ -203,14 +193,12 @@ async def search_marketplace_skills(
 async def _search_skills_sh_skills(
     normalized: str,
     workspace_path: Path,
-    *,
-    limit: int,
 ) -> dict[str, Any]:
     try:
         async with _skills_client() as client:
             response = await client.get(
                 _SEARCH_URL,
-                params={"q": normalized, "limit": min(max(limit, 1), 50)},
+                params={"q": normalized, "limit": 20},
             )
             response.raise_for_status()
             payload = _response_json_object(response) or {}
@@ -241,14 +229,12 @@ async def _search_skills_sh_skills(
 async def _search_skillhub_skills(
     normalized: str,
     workspace_path: Path,
-    *,
-    limit: int,
 ) -> dict[str, Any]:
     try:
         async with _skillhub_client() as client:
             response = await client.get(
                 _SKILLHUB_SEARCH_URL,
-                params={"q": normalized, "limit": min(max(limit, 1), 50)},
+                params={"q": normalized, "limit": 20},
             )
             response.raise_for_status()
             payload = _response_json_object(response) or {}
@@ -276,8 +262,6 @@ async def _search_skillhub_skills(
 
 async def _trending_skillhub_skills(
     workspace_path: Path,
-    *,
-    limit: int,
 ) -> dict[str, Any]:
     try:
         async with _skillhub_client() as client:
@@ -299,7 +283,7 @@ async def _trending_skillhub_skills(
         skill = _skillhub_skill(cast(dict[str, Any], row), installed, rank=rank)
         if skill is not None:
             skills.append(skill)
-        if len(skills) >= min(max(limit, 1), 20):
+        if len(skills) >= 8:
             break
     return {
         "skills": skills,
@@ -312,7 +296,6 @@ async def _trending_skillhub_skills(
 async def marketplace_skill_trends(
     skill_ids: list[str] | None = None,
 ) -> dict[str, dict[str, list[int]]]:
-    """Return install history independently, filling requested cache misses."""
     requested = _valid_skill_refs(skill_ids or [])
     async with _skills_client() as client:
         weekly_installs = await _load_weekly_installs(client)
@@ -338,7 +321,6 @@ async def install_marketplace_skill(
     provider: str = _PROVIDER_SKILLS_SH,
     version: str = "",
 ) -> dict[str, Any]:
-    """Install one normalized marketplace result into ``<workspace>/skills``."""
     selected = _valid_provider(provider, allow_all=False)
     if selected == _PROVIDER_SKILLHUB:
         return await _install_skillhub_skill(skill_id, version, workspace_path)
@@ -383,7 +365,6 @@ async def _install_skills_sh_skill(
         "--yes",
     )
 
-    # Stage the CLI's output too: it must not overwrite a same-name installation.
     with tempfile.TemporaryDirectory(prefix=".nanobot-install-", dir=target.parent) as temporary:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -697,7 +678,6 @@ def _skillhub_client() -> httpx.AsyncClient:
 
 
 def _installed_skill_origins(workspace_path: Path) -> dict[str, tuple[str, str] | None]:
-    """Read optional installation receipts, never infer origin from a skill name."""
     installed: dict[str, tuple[str, str] | None] = {}
     for entry in SkillsLoader(workspace_path, installed_only=True).list_skills(filter_unavailable=False):
         name = entry["name"]
@@ -721,7 +701,6 @@ def _installed_skill_origins(workspace_path: Path) -> dict[str, tuple[str, str] 
         if provider == _PROVIDER_SKILLS_SH and isinstance(source, str) and _SOURCE_RE.fullmatch(source):
             installed[name] = (_PROVIDER_SKILLS_SH, source.lower())
         elif provider == _PROVIDER_SKILLHUB and source == "":
-            # SkillHub's download API addresses a globally unique slug, not its display handle.
             installed[name] = (_PROVIDER_SKILLHUB, "")
     return installed
 

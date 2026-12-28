@@ -25,7 +25,6 @@ describe("NanobotTui composer", () => {
   }
 
   test("handles IME commit, post-Enter typing, keypad/Shift/Ctrl+J newlines, and placeholder toggling", async () => {
-    // Waits for an IME commit before reading submitted text
     {
       const sent: string[] = []
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
@@ -42,7 +41,6 @@ describe("NanobotTui composer", () => {
       expect(sent).toEqual(["你好"])
     }
 
-    // Keeps input typed immediately after Enter in the next draft
     {
       const sent: string[] = []
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
@@ -60,7 +58,6 @@ describe("NanobotTui composer", () => {
       expect(composer.plainText).toBe("next")
     }
 
-    // Submits with keypad Enter and keeps its modified forms as newlines
     {
       const sent: string[] = []
       const s = await createRenderer({
@@ -90,7 +87,6 @@ describe("NanobotTui composer", () => {
       }
     }
 
-    // Inserts newlines with Shift+Enter and Ctrl+J fallback
     {
       const sent: string[] = []
       const s = await createRenderer({
@@ -119,7 +115,6 @@ describe("NanobotTui composer", () => {
       expect(ui.composerFrame.height).toBeGreaterThanOrEqual(3)
     }
 
-    // Clears and restores placeholder on typing and backspacing
     {
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
       const app = mount(s)
@@ -146,7 +141,6 @@ describe("NanobotTui composer", () => {
   })
 
   test("inspects pasted native file paths, preserves surrounding edits, handles cancellation, and enforces limits", async () => {
-    // Confirmed pasted video path becomes removable reference and retains failed sends
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const transport = client()
@@ -177,7 +171,6 @@ describe("NanobotTui composer", () => {
       expect(ui.composer.plainText).toBe("./missing.mp4")
     }
 
-    // Preserves prepended and appended text while a native pasted path is checked
     for (const prepend of [false, true]) {
       const s = await createRenderer({ width: 100, height: 24, screenMode: "alternate-screen" })
       const transport = client()
@@ -202,7 +195,6 @@ describe("NanobotTui composer", () => {
       expect(sent[0]?.options.media).toEqual([{ path, name: "image.png" }])
     }
 
-    // Cancels edited native path and clears checking status without losing text
     {
       const s = await createRenderer({ width: 100, height: 24, screenMode: "alternate-screen" })
       const transport = client()
@@ -221,7 +213,6 @@ describe("NanobotTui composer", () => {
       expect(ui.status.plainText).not.toContain("Checking local attachment")
     }
 
-    // Allows one referenced video plus four non-video attachments including a clipboard image
     {
       const s = await createRenderer({ width: 100, height: 24, screenMode: "alternate-screen" })
       const transport = client()
@@ -234,7 +225,7 @@ describe("NanobotTui composer", () => {
       transport.sendAttachments = async (_content, options) => { sentOptions.push(options); return "accepted" }
       const app = NanobotTui.mount(s.renderer, options, transport,
         new MockTreeSitterClient({ autoResolveTimeout: 0 }), undefined,
-        { read: async () => ({ mimeType: "image/png", dataUrl: "data:image/png;base64,eA==" }), dispose: async () => {} })
+        { read: async () => ({ kind: "image", mimeType: "image/png", dataUrl: "data:image/png;base64,eA==" }), dispose: async () => {} })
       app.accept({ event: "attached", chat_id: "chat" })
       const ui = app as unknown as { ready: boolean; pathInspectionPending: boolean; composer: TextareaRenderable; draft: { imageCount: number }; status: { plainText: string } }
       await waitUntil(() => ui.ready)
@@ -265,7 +256,6 @@ describe("NanobotTui composer", () => {
   })
 
   test("compacts large pastes and retains image drafts until acceptance and across upload failure", async () => {
-    // Compacts large pastes without changing sent text
     {
       const sent: string[] = []
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
@@ -289,7 +279,6 @@ describe("NanobotTui composer", () => {
       expect(ui.composer.plainText).toBe("")
     }
 
-    // Retains image and text until acceptance and after upload failure
     {
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
       const transport = client()
@@ -302,7 +291,7 @@ describe("NanobotTui composer", () => {
       }
       const app = NanobotTui.mount(s.renderer, options, transport,
         new MockTreeSitterClient({ autoResolveTimeout: 0 }), undefined,
-        { read: async () => ({ mimeType: "image/png", dataUrl: "data:image/png;base64,eA==" }), dispose: async () => {} })
+        { read: async () => ({ kind: "image", mimeType: "image/png", dataUrl: "data:image/png;base64,eA==" }), dispose: async () => {} })
       app.accept({ event: "attached", chat_id: "chat" })
       const ui = app as unknown as { ready: boolean; composer: TextareaRenderable; draft: { imageCount: number }; status: { plainText: string } }
       await waitUntil(() => ui.ready)
@@ -324,13 +313,13 @@ describe("NanobotTui composer", () => {
   })
 
   test("manages clipboard image placeholders, atomic cursor/deletion, active-turn errors, command guards, and destroy cleanup", async () => {
-    // Pastes clipboard images into removable placeholders and sends their data
     {
       const sent: string[] = []
       const sentOptions: MessageOptions[] = []
       let disposed = false
       const clipboard: ClipboardImageReader = {
         read: async () => ({
+          kind: "image",
           mimeType: "image/png",
           dataUrl: "data:image/png;base64,AAEC/w==",
         }),
@@ -428,10 +417,10 @@ describe("NanobotTui composer", () => {
       expect(disposed).toBeTrue()
     }
 
-    // Atomic cursor movement and deletion for image placeholders
     {
       const clipboard: ClipboardImageReader = {
         read: async () => ({
+          kind: "image",
           mimeType: "image/png",
           dataUrl: "data:image/png;base64,AAEC/w==",
         }),
@@ -508,11 +497,14 @@ describe("NanobotTui composer", () => {
       expect(ui.composer.plainText.trim()).toBe("")
     }
 
-    // Keeps clipboard failures visible while an agent turn is active
     {
       const sent: string[] = []
+      let mode: "text" | "empty" = "text"
       const clipboard: ClipboardImageReader = {
-        read: async () => { throw new Error("No image in clipboard") },
+        read: async () => {
+          if (mode === "text") return { kind: "text", text: "请检查 ∑x_i = π 🚀" }
+          throw new Error("Clipboard is empty")
+        },
         dispose: async () => undefined,
       }
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
@@ -526,20 +518,44 @@ describe("NanobotTui composer", () => {
       )
       app.accept({ event: "attached", chat_id: "chat" })
       await waitUntil(() => (app as unknown as { ready: boolean }).ready)
-      const composer = (app as unknown as { composer: TextareaRenderable }).composer
-      composer.setText("start")
-      composer.submit()
-      await waitUntil(() => sent.length === 1)
+      const ui = app as unknown as {
+        composer: TextareaRenderable
+        status: { plainText: string }
+        transcript: Transcript
+      }
+      const transcriptRowsBefore = ui.transcript.root.getChildren().length
 
       s.mockInput.pressKey("v", { ctrl: true })
-      await waitUntil(() => s.captureCharFrame().includes("No image in clipboard") === true)
+      await waitUntil(() => ui.composer.plainText === "请检查 ∑x_i = π 🚀")
+      expect(ui.status.plainText).toBe("Ready")
+      expect(ui.transcript.root.getChildren()).toHaveLength(transcriptRowsBefore)
+      await s.flush()
+      expect(s.captureCharFrame()).not.toContain("×")
+
+      ui.composer.setText("start")
+      ui.composer.submit()
+      await waitUntil(() => sent.length === 1)
+      const rowsAfterSubmit = ui.transcript.root.getChildren().length
+
+      s.mockInput.pressKey("v", { ctrl: true })
+      await waitUntil(() => ui.composer.plainText === "请检查 ∑x_i = π 🚀")
+      expect(ui.transcript.root.getChildren()).toHaveLength(rowsAfterSubmit)
+
+      mode = "empty"
+      s.mockInput.pressKey("v", { ctrl: true })
+      await waitUntil(() => ui.status.plainText.includes("Clipboard is empty"))
+      await Bun.sleep(100)
+      await s.flush()
+      expect(s.captureCharFrame()).toContain("Clipboard is empty")
+      expect(s.captureCharFrame()).not.toContain("×")
+      expect(ui.transcript.root.getChildren()).toHaveLength(rowsAfterSubmit)
     }
 
-    // Keeps image placeholders out of command arguments
     {
       const sent: string[] = []
       const clipboard: ClipboardImageReader = {
         read: async () => ({
+          kind: "image",
           mimeType: "image/png",
           dataUrl: "data:image/png;base64,AAEC/w==",
         }),
@@ -580,9 +596,9 @@ describe("NanobotTui composer", () => {
       expect(ui.composer.plainText).toBe("/model [Image #1] ")
     }
 
-    // Ignores clipboard result finishing after renderer is destroyed
     {
       let resolveRead: ((image: {
+        kind: "image"
         mimeType: "image/png"
         dataUrl: string
       }) => void) | undefined
@@ -606,14 +622,107 @@ describe("NanobotTui composer", () => {
       s.mockInput.pressKey("v", { ctrl: true })
       await waitUntil(() => resolveRead !== undefined)
       s.renderer.destroy()
-      resolveRead?.({ mimeType: "image/png", dataUrl: "data:image/png;base64,AAAA" })
+      resolveRead?.({ kind: "image", mimeType: "image/png", dataUrl: "data:image/png;base64,AAAA" })
       await Bun.sleep(10)
       expect(disposed).toBeTrue()
+    }
+
+    {
+      const sent: string[] = []
+      const sentOptions: MessageOptions[] = []
+      const transport = client(sent, [], [], sentOptions)
+      transport.inspectAttachment = async (path) => ({
+        path,
+        name: "chart.png",
+        size: 6,
+        kind: "image",
+        mime: "image/png",
+        url: "/api/media/sig/chart",
+      })
+      const clipboard: ClipboardImageReader = {
+        read: async () => ({
+          kind: "image",
+          mimeType: "image/png",
+          dataUrl: "data:image/png;base64,AAEC/w==",
+        }),
+        dispose: async () => undefined,
+      }
+      const s = await createRenderer({
+        width: 88,
+        height: 24,
+        screenMode: "alternate-screen",
+        exitOnCtrlC: false,
+      })
+      const app = NanobotTui.mount(
+        s.renderer,
+        options,
+        transport,
+        new MockTreeSitterClient({ autoResolveTimeout: 0 }),
+        undefined,
+        clipboard,
+      )
+      app.accept({ event: "attached", chat_id: "chat" })
+      const ui = app as unknown as {
+        ready: boolean
+        composer: TextareaRenderable
+        draft: { imageCount: number }
+        pathInspectionPending: boolean
+      }
+      await waitUntil(() => ui.ready)
+
+      ui.composer.setText("initial turn")
+      ui.composer.submit()
+      await waitUntil(() => sent.length === 1)
+
+      ui.composer.setText("queued follow-up")
+      s.mockInput.pressTab()
+      await waitUntil(() => ui.composer.plainText === "")
+
+      s.mockInput.pressKey("v", { ctrl: true })
+      await waitUntil(() => ui.composer.plainText === "[Image #1] ")
+      await s.mockInput.typeText("check screenshot")
+
+      s.mockInput.pressArrow("up", { meta: true })
+      expect(ui.composer.plainText).toBe("queued follow-up\n\n[Image #1] check screenshot")
+      expect(ui.draft.imageCount).toBe(1)
+      expect(ui.composer.getLineHighlights(2)).toHaveLength(1)
+
+      ui.composer.submit()
+      await waitUntil(() => sent.length === 2)
+      expect(sent[1]).toBe("queued follow-up\n\n check screenshot")
+      expect(sentOptions[1]?.media).toEqual([{
+        data_url: "data:image/png;base64,AAEC/w==",
+        name: "clipboard-image-1.png",
+      }])
+
+      ui.composer.setText("queued before stop")
+      s.mockInput.pressTab()
+      await waitUntil(() => ui.composer.plainText === "")
+
+      s.mockInput.pressKey("v", { ctrl: true })
+      await waitUntil(() => ui.draft.imageCount === 1)
+      await s.mockInput.pasteBracketedText("/project/chart.png")
+      await waitUntil(() => !ui.pathInspectionPending && ui.draft.imageCount === 2)
+      expect(ui.composer.plainText).toBe("[Image #1] [Image #2: chart.png]")
+
+      s.mockInput.pressCtrlC()
+      await waitUntil(() => sent.at(-1) === "/stop")
+      expect(ui.composer.plainText).toBe("[Image #1] [Image #2: chart.png]\n\nqueued before stop")
+      expect(ui.draft.imageCount).toBe(2)
+      expect(ui.composer.getLineHighlights(0)).toHaveLength(2)
+
+      app.accept({ event: "turn_end", chat_id: "chat", turn_id: "turn", outcome: "cancelled" })
+      ui.composer.submit()
+      await waitUntil(() => sent.length === 4)
+      expect(sent[3]).toBe("[Image #2: chart.png]\n\nqueued before stop")
+      expect(sentOptions[3]?.media).toEqual([
+        { data_url: "data:image/png;base64,AAEC/w==", name: "clipboard-image-1.png" },
+        { path: "/project/chart.png", name: "chart.png" },
+      ])
     }
   })
 
   test("submits running goals, steers with Enter, queues with Tab, restores with Alt+Up, and reconciles remote/simultaneous turns", async () => {
-    // Submits a running goal with enter and tab
     for (const key of ["enter", "tab"] as const) {
       const sent: string[] = []
       const s = await createRenderer({ width: 88, height: 24, screenMode: "alternate-screen" })
@@ -663,7 +772,6 @@ describe("NanobotTui composer", () => {
       expect(ui.queuePreview.root.visible).toBeFalse()
     }
 
-    // Steers with Enter, queues with Tab, and restores queued text with Alt+Up
     {
       const sent: string[] = []
       const sentOptions: MessageOptions[] = []
@@ -741,7 +849,6 @@ describe("NanobotTui composer", () => {
       expect((app as unknown as { activeTurn: boolean }).activeTurn).toBeTrue()
     }
 
-    // Projects user turns from another terminal without duplicating replayed history
     {
       const s = await createRenderer({ width: 88, height: 24, screenMode: "alternate-screen" })
       const app = mount(s)
@@ -794,7 +901,6 @@ describe("NanobotTui composer", () => {
       expect(state.activeTurn).toBeFalse()
     }
 
-    // Reconciles simultaneous submits to the gateway-owned turn
     {
       const sent: string[] = []
       const s = await createRenderer({ width: 88, height: 24, screenMode: "alternate-screen" })
@@ -827,7 +933,6 @@ describe("NanobotTui composer", () => {
   })
 
   test("recalls prompt history without breaking wrapped movement and completes slash commands and skills", async () => {
-    // Recalls submitted prompts without stealing multiline cursor movement
     {
       const sent: string[] = []
       const s = await createRenderer({ width: 72, height: 20, screenMode: "alternate-screen" })
@@ -864,7 +969,6 @@ describe("NanobotTui composer", () => {
       expect(composer.plainText).toBe(wrapped)
     }
 
-    // Discovers and completes gateway slash commands without sending them
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const sent: string[] = []
@@ -894,7 +998,6 @@ describe("NanobotTui composer", () => {
       expect(sent).toEqual([])
     }
 
-    // Completes /se to /sessions with enter and tab
     for (const key of ["enter", "tab"] as const) {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const sent: string[] = []
@@ -926,7 +1029,6 @@ describe("NanobotTui composer", () => {
       expect(sent).toEqual([])
     }
 
-    // Completes available skills with arrows, Enter, Tab, and Escape
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const sent: string[] = []
@@ -940,8 +1042,8 @@ describe("NanobotTui composer", () => {
       app.accept({ event: "attached", chat_id: "chat" })
       await waitUntil(() => ui.ready)
       ui.skillCandidates = [
-        { name: "simplify", description: "Simplify code", source: "workspace" },
-        { name: "verify", description: "Verify public behavior", source: "builtin" },
+        { name: "simplify", description: "Simplify code" },
+        { name: "verify", description: "Verify public behavior" },
       ]
 
       await s.mockInput.typeText("$")
@@ -990,7 +1092,6 @@ describe("NanobotTui composer", () => {
       expect(ui.skillMenu.visible).toBe(false)
     }
 
-    // Does not queue unmatched skill text when Tab dismisses completion
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const sent: string[] = []
@@ -1007,7 +1108,6 @@ describe("NanobotTui composer", () => {
       ui.skillCandidates = [{
         name: "verify",
         description: "Verify public behavior",
-        source: "builtin",
       }]
 
       ui.composer.setText("start an active turn")

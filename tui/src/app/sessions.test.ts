@@ -21,7 +21,6 @@ describe("NanobotTui session navigation", () => {
   }
 
   test("switches/creates chats, preserves queued follow-ups, refreshes expired credentials, and handles session picker loading/dismissal", async () => {
-    // Switches and creates gateway chats without replacing core slash commands
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -84,7 +83,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Switches away from running session without losing its queued follow-ups
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -149,8 +147,7 @@ describe("NanobotTui session navigation", () => {
 
         ui.composer.setText("/sessions")
         ui.composer.submit()
-        await waitUntil(() => ui.sessionMenu.visible)
-        await Bun.sleep(120)
+        await waitUntil(() => ui.sessionMenu.visible && ui.status.plainText.includes("2 sessions"))
         expect(ui.status.plainText).toContain("2 sessions")
 
         ui.composer.setText("other")
@@ -184,7 +181,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Refreshes expired API credentials before opening sessions
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -247,7 +243,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Switches sessions by clicking a row in /sessions picker and restores focus
     {
       const original = globalThis.fetch
       globalThis.fetch = ((input: string | URL | Request) => {
@@ -301,7 +296,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Blocks sends and ignores late session results after closing picker
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -349,7 +343,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Applies a query typed while sessions are still loading
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -398,7 +391,6 @@ describe("NanobotTui session navigation", () => {
   })
 
   test("tracks canonical model presets, respects overrides, refreshes after /model, and preserves slash lifecycles", async () => {
-    // Tracks canonical presets without overwriting a session override
     {
       const s = await createRenderer({ width: 96, height: 20, screenMode: "alternate-screen" })
       const app = mount(s)
@@ -425,7 +417,6 @@ describe("NanobotTui session navigation", () => {
       expect(ui.runtimeControls.modelText.plainText).not.toContain("DeepSeek")
     }
 
-    // Returns a default-following chat to canonical default preset
     {
       const s = await createRenderer({ width: 96, height: 20, screenMode: "alternate-screen" })
       const app = NanobotTui.mount(
@@ -448,7 +439,6 @@ describe("NanobotTui session navigation", () => {
       expect(ui.runtimeControls.modelText.plainText).not.toContain("deepseek/deepseek-chat")
     }
 
-    // Refreshes canonical preset after /model command completes
     {
       const s = await createRenderer({ width: 96, height: 20, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -500,7 +490,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Preserves gateway slash lifecycle while local navigation stays in the same menu
     {
       const s = await createRenderer({ width: 80, height: 24, screenMode: "alternate-screen" })
       const sent: string[] = []
@@ -555,7 +544,6 @@ describe("NanobotTui session navigation", () => {
   })
 
   test("opens composer runtime controls by mouse/keyboard and selects presets beyond visible limit", async () => {
-    // Opens composer runtime controls by mouse and applies canonical choices
     {
       const original = globalThis.fetch
       const sent: string[] = []
@@ -681,7 +669,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Selects model presets beyond the runtime menu's visible limit
     {
       const original = globalThis.fetch
       const sent: string[] = []
@@ -869,7 +856,6 @@ describe("NanobotTui session navigation", () => {
   })
 
   test("shows compact session context and opens latest turn diffs as a full-screen navigable view", async () => {
-    // Shows compact session context and preserves composer on resize
     {
       const s = await createRenderer({ width: 96, height: 26, screenMode: "alternate-screen" })
       const original = globalThis.fetch
@@ -924,7 +910,6 @@ describe("NanobotTui session navigation", () => {
       }
     }
 
-    // Opens latest turn diff as a full-screen, navigable view
     {
       const s = await createRenderer({ width: 96, height: 28, screenMode: "alternate-screen", consoleMode: "disabled" })
       const app = mount(s)
@@ -1027,6 +1012,268 @@ describe("NanobotTui session navigation", () => {
       await waitUntil(() => !ui.diffViewer.visible)
       await s.flush()
       expect(s.captureCharFrame()).toContain("Ask nanobot anything")
+    }
+  })
+
+  test("syncs open session menu in real time from WebSocket events and reconnects with zero idle HTTP polling", async () => {
+    const s = await createRenderer({ width: 96, height: 24, screenMode: "alternate-screen" })
+    const original = globalThis.fetch
+    let sessionRequests = 0
+    let sidebarRequests = 0
+    let serverSessions: Array<Record<string, unknown>> = [
+      { key: "websocket:chat", title: "Current chat", preview: "Current work" },
+      { key: "websocket:other", title: "Release checklist", preview: "Ship it" },
+    ]
+    let serverSidebar: Record<string, unknown> = {
+      pinned_keys: [],
+      title_overrides: {},
+    }
+    let holdNextSessionsFetch = false
+    let releaseHeldSessionsFetch: (() => void) | undefined
+
+    globalThis.fetch = ((input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith("/api/sessions")) {
+        sessionRequests += 1
+        if (holdNextSessionsFetch) {
+          holdNextSessionsFetch = false
+          return new Promise<Response>((resolve) => {
+            releaseHeldSessionsFetch = () => resolve(Response.json({ sessions: serverSessions }))
+          })
+        }
+        return Promise.resolve(Response.json({ sessions: serverSessions }))
+      }
+      if (url.endsWith("/api/webui/sidebar-state")) {
+        sidebarRequests += 1
+        return Promise.resolve(Response.json(serverSidebar))
+      }
+      return Promise.resolve(Response.json({
+        schemaVersion: 3,
+        projection: "events",
+        events: [],
+        page: { has_more_before: false },
+      }))
+    }) as typeof fetch
+
+    const app = NanobotTui.mount(
+      s.renderer,
+      { ...options, apiUrl: "http://nanobot.test", apiToken: "secret" },
+      client(),
+      new MockTreeSitterClient({ autoResolveTimeout: 0 }),
+    )
+    const ui = app as unknown as {
+      ready: boolean
+      sessionTitle: string
+      composer: TextareaRenderable
+      sessionMenu: { visible: boolean }
+      status: TextRenderable
+      handleStatus(
+        status: "connected" | "reconnecting",
+        detail?: string,
+        info?: { endpoint: string; attempt: number; elapsedMs: number },
+      ): void
+    }
+
+    try {
+      ui.handleStatus("connected")
+      app.accept({ event: "attached", chat_id: "chat" })
+      await waitUntil(() => ui.ready)
+
+      const scheduledIntervals: number[] = []
+      const scheduledLongTimeouts: number[] = []
+      const origSetInterval = globalThis.setInterval
+      const origSetTimeout = globalThis.setTimeout
+      globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+        scheduledIntervals.push(Number(args[1] ?? 0))
+        return origSetInterval(...args)
+      }) as typeof setInterval
+      globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+        const delay = Number(args[1] ?? 0)
+        if (delay >= 250) scheduledLongTimeouts.push(delay)
+        return origSetTimeout(...args)
+      }) as typeof setTimeout
+      try {
+        ui.composer.setText("/sessions")
+        ui.composer.submit()
+        await waitUntil(() => ui.sessionMenu.visible)
+        await s.flush()
+        expect(sessionRequests).toBe(1)
+        expect(sidebarRequests).toBe(1)
+        expect(s.captureCharFrame()).toContain("Release checklist")
+        expect(ui.status.plainText).toBe("2 sessions")
+
+        await Bun.sleep(50)
+        expect(scheduledIntervals).toEqual([])
+        expect(scheduledLongTimeouts).toEqual([])
+        expect(sessionRequests).toBe(1)
+        expect(sidebarRequests).toBe(1)
+      } finally {
+        globalThis.setInterval = origSetInterval
+        globalThis.setTimeout = origSetTimeout
+      }
+
+      app.accept({
+        event: "sidebar_state_updated",
+        state: {
+          pinned_keys: ["websocket:other"],
+          title_overrides: {
+            "websocket:chat": "Renamed active chat",
+            "websocket:other": "Pinned release v2",
+          },
+        },
+      })
+      await s.flush()
+      expect(sessionRequests).toBe(1)
+      expect(sidebarRequests).toBe(1)
+      expect(ui.sessionTitle).toBe("Renamed active chat")
+      expect(s.captureCharFrame()).toContain("◆ Pinned release v2")
+
+      app.accept({
+        event: "sidebar_state_updated",
+        state: {
+          pinned_keys: [],
+          title_overrides: {},
+        },
+      })
+      await s.flush()
+      expect(sessionRequests).toBe(1)
+      expect(sidebarRequests).toBe(1)
+      expect(ui.sessionTitle).toBe("Current chat")
+      expect(s.captureCharFrame()).toContain("Release checklist")
+      expect(s.captureCharFrame()).not.toContain("◆ Pinned release v2")
+
+      serverSessions = [
+        ...serverSessions,
+        { key: "websocket:third", title: "Background deploy", preview: "Deploying", run_started_at: 1_700_000_100 },
+      ]
+      app.accept({ event: "session_updated", chat_id: "third", scope: "metadata" })
+      app.accept({ event: "sessions_changed" })
+      await waitUntil(() => ui.status.plainText === "3 sessions")
+      await s.flush()
+      expect(sessionRequests).toBe(2)
+      expect(sidebarRequests).toBe(1)
+      expect(s.captureCharFrame()).toContain("Background deploy")
+
+      holdNextSessionsFetch = true
+      serverSessions = [
+        { key: "websocket:chat", title: "Current chat", preview: "Current work" },
+        { key: "websocket:other", title: "Release checklist", preview: "Ship it" },
+        { key: "websocket:third", title: "Background deploy", preview: "Finished" },
+      ]
+      app.accept({ event: "session_updated", chat_id: "third", scope: "thread" })
+      await waitUntil(() => releaseHeldSessionsFetch !== undefined)
+      expect(sessionRequests).toBe(3)
+
+      serverSessions = [
+        ...serverSessions,
+        { key: "websocket:fourth", title: "Post-deploy audit", preview: "All green" },
+      ]
+      app.accept({ event: "sessions_changed" })
+      app.accept({ event: "sessions_changed" })
+      releaseHeldSessionsFetch!()
+      releaseHeldSessionsFetch = undefined
+
+      await waitUntil(() => ui.status.plainText === "4 sessions")
+      await s.flush()
+      expect(sessionRequests).toBe(4)
+      expect(sidebarRequests).toBe(1)
+      expect(s.captureCharFrame()).toContain("Post-deploy audit")
+
+      ui.handleStatus("reconnecting", "connection closed", {
+        endpoint: "127.0.0.1:8769",
+        attempt: 1,
+        elapsedMs: 100,
+      })
+      serverSidebar = {
+        pinned_keys: ["websocket:fourth"],
+        title_overrides: { "websocket:fourth": "Pinned after reconnect" },
+      }
+      serverSessions = [
+        ...serverSessions,
+        { key: "websocket:fifth", title: "Created while offline", preview: "Recovered" },
+      ]
+      ui.handleStatus("connected")
+      app.accept({ event: "attached", chat_id: "chat" })
+      await waitUntil(() => ui.status.plainText === "5 sessions")
+      await s.flush()
+      expect(sessionRequests).toBe(5)
+      expect(sidebarRequests).toBe(2)
+      const reconnectedFrame = s.captureCharFrame()
+      expect(reconnectedFrame).toContain("◆ Pinned after reconnect")
+      expect(reconnectedFrame).toContain("Created while offline")
+
+      s.mockInput.pressEscape()
+      await waitUntil(() => !ui.sessionMenu.visible)
+      ui.handleStatus("reconnecting", "connection closed", {
+        endpoint: "127.0.0.1:8769",
+        attempt: 1,
+        elapsedMs: 100,
+      })
+      ui.handleStatus("connected")
+      app.accept({ event: "attached", chat_id: "chat" })
+      await waitUntil(() => ui.ready)
+
+      holdNextSessionsFetch = true
+      ui.composer.setText("/sessions")
+      ui.composer.submit()
+      await waitUntil(() => releaseHeldSessionsFetch !== undefined)
+
+      app.accept({
+        event: "sidebar_state_updated",
+        state: {
+          pinned_keys: ["websocket:fifth"],
+          title_overrides: { "websocket:fifth": "Live WS override wins" },
+        },
+      })
+      const snapshotWhileLoading = [...serverSessions]
+      releaseHeldSessionsFetch!()
+      releaseHeldSessionsFetch = undefined
+      serverSessions = [
+        ...snapshotWhileLoading,
+        { key: "websocket:sixth", title: "Added during initial load", preview: "Queued" },
+      ]
+      app.accept({ event: "sessions_changed" })
+
+      await waitUntil(() => ui.sessionMenu.visible && ui.status.plainText === "6 sessions")
+      await s.flush()
+      const postLoadFrame = s.captureCharFrame()
+      expect(postLoadFrame).toContain("◆ Live WS override wins")
+      expect(postLoadFrame).toContain("Added during initial load")
+
+      holdNextSessionsFetch = true
+      app.accept({ event: "sessions_changed" })
+      await waitUntil(() => releaseHeldSessionsFetch !== undefined)
+      ;(app as unknown as { switchSession(session: {
+        chatId: string
+        title: string
+        preview: string
+        pinned: boolean
+        modelPreset: string
+      }): void }).switchSession({
+        chatId: "other",
+        title: "Release checklist",
+        preview: "Ship it",
+        pinned: false,
+        modelPreset: "pro",
+      })
+      releaseHeldSessionsFetch!()
+      releaseHeldSessionsFetch = undefined
+      await s.flush()
+      expect((app as unknown as { sessionTitle: string }).sessionTitle).toBe("Release checklist")
+      expect((app as unknown as { modelPreset: string | null }).modelPreset).toBe("pro")
+
+      ;(app as unknown as { client: { activeChatId: string } }).client.activeChatId = "brand-new-chat"
+      app.accept({ event: "attached", chat_id: "brand-new-chat" })
+      app.accept({
+        event: "sidebar_state_updated",
+        state: {
+          pinned_keys: [],
+          title_overrides: { "websocket:brand-new-chat": "Renamed from WebUI" },
+        },
+      })
+      expect((app as unknown as { sessionTitle: string }).sessionTitle).toBe("Renamed from WebUI")
+    } finally {
+      globalThis.fetch = original
     }
   })
 })

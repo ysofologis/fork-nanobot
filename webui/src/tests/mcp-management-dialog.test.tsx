@@ -62,7 +62,7 @@ describe("McpManagementDialog", () => {
     expect(within(dialog).getByText("3 enabled")).toBeInTheDocument();
     expect(within(dialog).queryByText("Close")).not.toBeInTheDocument();
 
-    const searchDocs = within(dialog).getByRole("checkbox", { name: /search_docs/ });
+    const searchDocs = within(dialog).getByRole("switch", { name: /search_docs/ });
     expect(searchDocs).toBeChecked();
     fireEvent.click(searchDocs);
 
@@ -75,14 +75,19 @@ describe("McpManagementDialog", () => {
     cleanup();
 
     const onAction = vi.fn();
-    renderDialog({ initialTab: "tools", onAction });
+    renderDialog({ initialTab: "overview", onAction });
 
     const secondDialog = screen.getByRole("dialog", { name: "Docs MCP" });
+    expect(within(secondDialog).getAllByText("Connected")).toHaveLength(1);
+    const overview = within(secondDialog).getByRole("tabpanel", { name: "Overview" });
+    expect(overview).not.toHaveTextContent("3 / 3");
+    expect(within(overview).getByText("list_sources")).toBeVisible();
+    fireEvent.click(within(overview).getByRole("button", { name: "View all" }));
     fireEvent.change(within(secondDialog).getByRole("textbox", { name: "Search tools" }), {
       target: { value: "write" },
     });
-    expect(within(secondDialog).getByRole("checkbox", { name: /write_note/ })).toBeInTheDocument();
-    await waitFor(() => expect(within(secondDialog).queryByRole("checkbox", { name: /search_docs/ })).not.toBeInTheDocument());
+    expect(within(secondDialog).getByRole("switch", { name: /write_note/ })).toBeInTheDocument();
+    await waitFor(() => expect(within(secondDialog).queryByRole("switch", { name: /search_docs/ })).not.toBeInTheDocument());
     expect(within(secondDialog).getByText("write", { selector: "mark" })).toBeVisible();
 
     fireEvent.click(within(secondDialog).getByRole("tab", { name: "Connection" }));
@@ -91,8 +96,21 @@ describe("McpManagementDialog", () => {
     expect(within(secondDialog).getByRole("link", { name: "Open docs" })).toBeInTheDocument();
     expect(within(secondDialog).getByRole("button", { name: "Remove connection" })).toBeInTheDocument();
     fireEvent.click(within(secondDialog).getByRole("switch", { name: "Use proxy" }));
+    expect(within(secondDialog).queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
     fireEvent.click(within(secondDialog).getByRole("button", { name: "Reconnect" }));
     expect(onAction).toHaveBeenCalledWith("reconnect", "docs", {});
+  });
+
+  it("signs out of OAuth without removing the server and offers Connect again", () => {
+    const onAction = vi.fn();
+    const preset = { ...connectedPreset, auth: "oauth" as const };
+    const { updateDialog } = renderDialog({ initialTab: "connection", onAction, preset });
+    expect(screen.getByText("Authentication").nextElementSibling).toHaveTextContent("OAuth");
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(onAction).toHaveBeenCalledWith("sign_out", "docs");
+    updateDialog({ ...preset, configured: false, status: "authorization_required" });
+    expect(screen.queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
   });
 
   it("disables redundant bulk toggles, resets dirty drafts, refreshes loaded tools, and recovers empty search", async () => {
@@ -126,7 +144,7 @@ describe("McpManagementDialog", () => {
     expect(within(dialog).getByText("0 / 3")).toBeVisible();
 
     fireEvent.click(within(dialog).getByText("Clear search"));
-    await waitFor(() => expect(within(dialog).getByRole("checkbox", { name: /search_docs/ })).toBeVisible());
+    await waitFor(() => expect(within(dialog).getByRole("switch", { name: /search_docs/ })).toBeVisible());
     cleanup();
 
     renderDialog({
@@ -140,12 +158,20 @@ describe("McpManagementDialog", () => {
       },
     });
     const describedDialog = screen.getByRole("dialog", { name: "Docs MCP" });
+    const details = within(describedDialog).getByRole("button", { name: "search_docs" });
+    expect(details).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(details);
+    expect(details).toHaveAttribute("aria-expanded", "true");
     expect(within(describedDialog).getByText("Full-text query across indexed knowledge articles.")).toBeVisible();
+    expect(within(describedDialog).getByRole("switch", { name: "search_docs" })).toBeChecked();
+    expect(within(describedDialog).queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
+    expect(within(describedDialog).queryByRole("button", { name: "list_sources" })).not.toBeInTheDocument();
     fireEvent.change(within(describedDialog).getByRole("textbox", { name: "Search tools" }), {
       target: { value: "markdown" },
     });
-    await waitFor(() => expect(within(describedDialog).queryByRole("checkbox", { name: /search_docs/ })).not.toBeInTheDocument());
-    expect(within(describedDialog).getByRole("checkbox", { name: /write_note/ })).toBeInTheDocument();
+    await waitFor(() => expect(within(describedDialog).queryByRole("switch", { name: /search_docs/ })).not.toBeInTheDocument());
+    expect(within(describedDialog).getByRole("switch", { name: /write_note/ })).toBeInTheDocument();
+    expect(within(describedDialog).getByRole("button", { name: "write_note" })).toHaveAttribute("aria-expanded", "true");
     expect(within(describedDialog).getByText("markdown", { selector: "mark" })).toBeVisible();
   });
 
@@ -219,8 +245,11 @@ describe("McpManagementDialog", () => {
     expect(reconnectOAuth).toHaveBeenCalledWith("docs", true, { use_proxy: "true" });
     cleanup();
 
-    renderDialog({ initialTab: "connection", preset: { ...connectedPreset, transport: "stdio" } });
+    renderDialog({ initialTab: "connection", preset: { ...connectedPreset, transport: "stdio", connection_summary: "docs mcp" } });
     expect(screen.queryByRole("switch", { name: "Use proxy" })).not.toBeInTheDocument();
+    expect(screen.getByText("Command").nextElementSibling).toHaveTextContent("docs mcp");
+    expect(screen.getByText("Transport").nextElementSibling).toHaveTextContent("STDIO");
+    expect(screen.queryByText("None")).not.toBeInTheDocument();
   });
 
   it("loads tools on entry, preserves draft selections during reinspection, and offers recovery on empty or failed inspection", async () => {
@@ -252,14 +281,14 @@ describe("McpManagementDialog", () => {
 
     updateDialog(connectedPreset);
     expect(within(skeletonDialog).queryByRole("status", { name: "Loading tools" })).not.toBeInTheDocument();
-    const searchDocs = within(skeletonDialog).getByRole("checkbox", { name: /search_docs/ });
+    const searchDocs = within(skeletonDialog).getByRole("switch", { name: /search_docs/ });
     fireEvent.click(searchDocs);
     expect(searchDocs).not.toBeChecked();
 
     updateDialog({ ...connectedPreset, tool_names: [] }, "test:docs");
     expect(within(skeletonDialog).queryByRole("status", { name: "Loading tools" })).not.toBeInTheDocument();
-    expect(within(skeletonDialog).getByRole("checkbox", { name: /search_docs/ })).not.toBeChecked();
-    expect(within(skeletonDialog).getByRole("checkbox", { name: /write_note/ })).toBeChecked();
+    expect(within(skeletonDialog).getByRole("switch", { name: /search_docs/ })).not.toBeChecked();
+    expect(within(skeletonDialog).getByRole("switch", { name: /write_note/ })).toBeChecked();
     expect(within(skeletonDialog).getByText("2 enabled")).toBeInTheDocument();
     expect(within(skeletonDialog).getByRole("button", { name: "Save changes" })).toBeEnabled();
     cleanup();
@@ -287,6 +316,98 @@ describe("McpManagementDialog", () => {
       expect(onAction, message).toHaveBeenLastCalledWith("test", "docs");
       cleanup();
     }
+  });
+
+  it("keeps unsaved tools bar across tabs, displays persisted counts on Overview, guards close/Reconnect/Remove, and supports Connection secret visibility and Save & reconnect", async () => {
+    const onToolsChange = vi.fn().mockResolvedValue(true);
+    const onAction = vi.fn();
+    const secretPreset: McpPresetInfo = {
+      ...connectedPreset,
+      required_fields: [
+        { name: "api_key", label: "API Key", secret: true, required: true, configured: true },
+        { name: "webhook_secret", label: "Webhook Secret", secret: true, required: false, configured: false },
+      ],
+    };
+    renderDialog({ initialTab: "tools", onToolsChange, onAction, preset: secretPreset });
+
+    const dialog = screen.getByRole("dialog", { name: "Docs MCP" });
+    fireEvent.click(within(dialog).getByRole("switch", { name: /search_docs/ }));
+    expect(within(dialog).getByText("2 enabled")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Overview" }));
+    expect(within(dialog).getByRole("button", { name: "Save changes" })).toBeVisible();
+    const overview = within(dialog).getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview).getByText("3 enabled")).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    const unsavedDialog = await screen.findByRole("alertdialog", { name: "Unsaved tool changes" });
+    fireEvent.click(within(unsavedDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Docs MCP" })).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Connection" }));
+    expect(within(dialog).getByText("Not configured")).toBeVisible();
+    const apiKeyInput = within(dialog).getByLabelText("API Key");
+    expect(apiKeyInput).toHaveAttribute("type", "password");
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Show secret" })[0]);
+    expect(apiKeyInput).toHaveAttribute("type", "text");
+
+    fireEvent.change(apiKeyInput, { target: { value: "sk-new-secret" } });
+    expect(within(dialog).queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+    const saveAndReconnect = within(dialog).getByRole("button", { name: "Save & reconnect" });
+    expect(saveAndReconnect).toBeVisible();
+    fireEvent.click(saveAndReconnect);
+
+    const reconnectConfirm = await screen.findByRole("alertdialog", { name: "Unsaved tool changes" });
+    fireEvent.click(within(reconnectConfirm).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(onToolsChange).toHaveBeenCalledWith("docs", ["write_note", "list_sources"]));
+    await waitFor(() => expect(onAction).toHaveBeenCalledWith("reconnect", "docs", { api_key: "sk-new-secret" }));
+
+    cleanup();
+    renderDialog({ initialTab: "connection", onAction, preset: secretPreset });
+    const removeTargetDialog = screen.getByRole("dialog", { name: "Docs MCP" });
+    fireEvent.click(within(removeTargetDialog).getByRole("button", { name: "Remove connection" }));
+    const removeDialog = await screen.findByRole("alertdialog", { name: "Remove Docs MCP?" });
+    fireEvent.click(within(removeDialog).getByRole("button", { name: "Cancel" }));
+    expect(onAction).not.toHaveBeenCalledWith("remove", "docs");
+    fireEvent.click(within(removeTargetDialog).getByRole("button", { name: "Remove connection" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog", { name: "Remove Docs MCP?" })).getByRole("button", { name: "Remove" }));
+    expect(onAction).toHaveBeenCalledWith("remove", "docs");
+  });
+
+  it("guards dirty MCP tool and connection drafts against accidental Escape and backdrop dismissal", async () => {
+    const secretPreset: McpPresetInfo = {
+      ...connectedPreset,
+      required_fields: [
+        { name: "api_key", label: "API Key", secret: true, required: true, configured: true },
+      ],
+    };
+    renderDialog({ initialTab: "tools", preset: secretPreset });
+    const dialog = screen.getByRole("dialog", { name: "Docs MCP" });
+    fireEvent.click(within(dialog).getByRole("switch", { name: /search_docs/ }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    const toolsConfirm = await screen.findByRole("alertdialog", { name: "Unsaved tool changes" });
+    fireEvent.click(within(toolsConfirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Docs MCP" })).toBeVisible();
+    cleanup();
+
+    renderDialog({ initialTab: "connection", preset: secretPreset });
+    const connDialog = screen.getByRole("dialog", { name: "Docs MCP" });
+    const apiKeyInput = within(connDialog).getByLabelText("API Key");
+    fireEvent.change(apiKeyInput, { target: { value: "sk-draft-secret" } });
+
+    fireEvent.keyDown(connDialog, { key: "Escape" });
+    let confirm = await screen.findByRole("alertdialog", { name: "Unsaved changes" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Docs MCP" })).toBeVisible();
+    expect(apiKeyInput).toHaveValue("sk-draft-secret");
+
+    fireEvent.pointerDown(connDialog.closest("[data-dialog-backdrop]")!);
+    confirm = await screen.findByRole("alertdialog", { name: "Unsaved changes" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Docs MCP" })).not.toBeInTheDocument());
   });
 });
 
@@ -579,6 +700,15 @@ describe("MCP connection draft lifecycle", () => {
     expect(actionHook.result.current.state.mcpFieldValues).toEqual({
       metabase: { mcp_url: actionDrafts.metabase.mcp_url }, docs: actionDrafts.docs,
     });
+
+    await act(async () => actionHook.result.current.state.setMcpFieldValues({
+      metabase: { api_key: "sk-plaintext" }, docs: { use_proxy: "true" },
+    }));
+    requestMutationMock.mockResolvedValueOnce({
+      presets: [{ ...metabasePreset, configured: true }], installed_count: 1,
+    });
+    await act(async () => actionHook.result.current.actions.handleMcpPresetAction("reconnect", "metabase", { api_key: "sk-plaintext" }));
+    expect(actionHook.result.current.state.mcpFieldValues).toEqual({ docs: { use_proxy: "true" } });
   });
 });
 
@@ -586,7 +716,7 @@ function renderMcpActions() {
   const client = new NanobotClient({ url: "ws://example.test" });
   client.requestMutation = requestMutationMock;
   return renderHook(() => {
-    const state = useSystemSettingsState(getToolsCatalog(client, "tok"));
+    const state = useSystemSettingsState(getToolsCatalog(client, "tok"), client);
     const actions = createSystemSettingsActions({
       state,
       featureCatalog: [],

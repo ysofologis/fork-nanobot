@@ -74,21 +74,17 @@ def _load_github_token() -> OAuthToken | None:
 
 
 def get_github_copilot_login_status() -> OAuthToken | None:
-    """Return the persisted GitHub OAuth token if available."""
     return _load_github_token()
 
 
 def login_github_copilot(
     print_fn: Callable[[str], None] | None = None,
-    prompt_fn: Callable[[str], str] | None = None,
     *,
     on_authorization: Callable[[str, str, int], None] | None = None,
     cancelled: threading.Event | None = None,
     open_browser: bool = True,
     persist: bool = True,
 ) -> OAuthToken:
-    """Run GitHub device flow and persist the GitHub OAuth token used for Copilot."""
-    del prompt_fn
     printer = print_fn or print
 
     def check_cancelled() -> None:
@@ -204,8 +200,6 @@ def login_github_copilot(
 
 
 class GitHubCopilotProvider(OpenAICompatProvider):
-    """Provider that exchanges a stored GitHub OAuth token for Copilot access tokens."""
-
     def __init__(
         self,
         default_model: str = "github-copilot/gpt-4.1",
@@ -246,8 +240,6 @@ class GitHubCopilotProvider(OpenAICompatProvider):
             return self._copilot_access_token
 
         async with self._copilot_token_lock:
-            # Re-check after acquiring the lock: another task may have refreshed
-            # the token while we were waiting.
             now = time.time()
             if self._copilot_access_token and now < self._copilot_expires_at - _EXPIRY_SKEW_SECONDS:
                 return self._copilot_access_token
@@ -282,12 +274,11 @@ class GitHubCopilotProvider(OpenAICompatProvider):
             self._copilot_access_token = str(token)
             return self._copilot_access_token
 
-    async def _refresh_client_api_key(self) -> str:
+    async def _refresh_client_api_key(self) -> None:
         token = await self._get_copilot_access_token()
         client = await self._ensure_client()
         self.api_key = token
         cast(Any, client).api_key = token
-        return token
 
     async def chat(
         self,
@@ -345,7 +336,6 @@ class GitHubCopilotProvider(OpenAICompatProvider):
 def cached_github_copilot_model_api(
     model: str, proxy: str | None = None,
 ) -> ModelAPICapabilities | None:
-    """Read the account's known model APIs without refreshing the catalog."""
     catalog = _GITHUB_COPILOT_MODEL_CATALOG.peek(cache_key=_copilot_catalog_cache_key(proxy))
     row = catalog.find(model) if catalog is not None else None
     return row.api if row is not None else None
@@ -456,7 +446,7 @@ def _parse_github_copilot_models(payload: Any) -> tuple[ProviderModelSpec, ...]:
                     catalog.positive_int(limits, "max_context_window_tokens")
                     or (fallback.context_window if fallback is not None else None)
                 ),
-                reasoning_efforts=catalog.reasoning_efforts(supports.get("reasoning_effort")),
+                reasoning_efforts=catalog.text_values(supports.get("reasoning_effort")),
                 api=api,
             )
         )

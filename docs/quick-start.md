@@ -48,7 +48,7 @@ If the browser did not open automatically, run:
 nanobot webui
 ```
 
-On a headless server or over SSH, use the terminal wizard instead:
+On a headless server, over SSH, or anytime you prefer staying in the terminal, run the Agent TUI setup wizard instead (and reopen full settings anytime inside chat with `/config`):
 
 ```bash
 nanobot onboard --wizard
@@ -174,8 +174,6 @@ On Windows, use `py -3 -m venv .venv`. Activate the environment (`source .venv/b
 python -m pip install -e .
 nanobot webui
 ```
-
-For contributor details, see [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 
 <details>
 <summary>If the <code>nanobot</code> command is not found</summary>

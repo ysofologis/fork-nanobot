@@ -14,12 +14,15 @@
         "label": "משתמשים מורשים",
         "placeholder": "* או מזהי משתמשים ב־Telegram"
       },
+      "language": {
+        "label": "שפת הפקודות",
+        "placeholder": "לפי טלגרם"
+      },
       "groupPolicy": {
         "label": "כללים לקבוצות",
         "choices": {
           "mention": "אזכורים בלבד",
-          "open": "כל ההודעות",
-          "allowlist": "רשימת מורשים"
+          "open": "כל ההודעות"
         }
       },
       "mode": {
@@ -65,6 +68,23 @@
           "true": "פעיל",
           "false": "כבוי"
         }
+      },
+      "coalesceToolHints": {
+        "label": "איחוד הודעות רצופות על שימוש בכלים",
+        "choices": {
+          "true": "פעיל",
+          "false": "כבוי"
+        }
+      },
+      "autoTopicTitle": {
+        "label": "כותרות לנושאים פרטיים בעזרת AI",
+        "choices": {
+          "true": "פעיל",
+          "false": "כבוי"
+        }
+      },
+      "autoTopicTitleMaxChars": {
+        "label": "אורך כותרת מרבי (1–128 תווים)"
       },
       "streamEditInterval": {
         "label": "זמן בין עדכונים (שניות)"

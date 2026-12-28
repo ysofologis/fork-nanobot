@@ -35,7 +35,6 @@ async function openThread(page: Page, events: ThreadProjectionEvent[] = [], loca
     });
   });
   await page.goto(`/browser/fixture.html?case=answer-order${reconnect ? "&reconnect=1" : ""}`);
-  // The load event does not await the fixture module's asynchronous startup.
   await page.evaluate(async (entry) => { await import(entry); }, "/browser/fixture.tsx");
   await expect.poll(() => attached.has(chatId)).toBe(true);
   await expect(page.getByRole("status", { name: "Loading conversation…" })).toHaveCount(0);
@@ -58,40 +57,79 @@ async function expectAnswerOrder(page: Page) {
     .toBeLessThan(texts.findIndex((text) => text.includes("Later answer")));
 }
 
-test("shows retry progress in the live thread across locales and widths", async ({ context }, info) => {
-  for (const scenario of [
-    { locale: "en", width: 1440, working: /^Working for \d/, waiting: /Connection failed\. Retrying in [1-9][0-9]*s/, retrying: "Connection failed. Retrying" },
-    { locale: "zh-CN", width: 390, working: "正在处理", waiting: /连接失败，[1-9][0-9]* 秒后重试/, retrying: "连接失败，正在重试" },
-  ]) {
-    const page = await context.newPage();
-    try {
-      await page.setViewportSize({ width: scenario.width, height: 900 });
-      await page.clock.install();
-      const { emit, errors } = await openThread(page, [], scenario.locale);
-      emit({ event: "user_message", ...base, text: "Retry fixture", starts_turn: true, active_turn_id: turnId });
-      await expect(page.getByText("Retry fixture", { exact: true })).toBeVisible();
-      emit({ event: "goal_status", ...base, status: "running", started_at: Date.now() / 1000 });
-      await expect(page.getByRole("status", { name: scenario.working })).toHaveText(scenario.working);
-      emit({ event: "retry_status", ...base, state: "waiting", attempt: 1, max_attempts: 4, error_kind: "connection", retry_after_s: 30 });
-      await expect(page.getByRole("status", { name: scenario.waiting })).toBeVisible();
-      await page.screenshot({ path: info.outputPath(`retry-waiting-${scenario.locale}.png`) });
-      await page.clock.fastForward(30_000);
-      await expect(page.getByRole("status", { name: scenario.retrying, exact: true })).toBeVisible();
-      await page.screenshot({ path: info.outputPath(`retry-status-${scenario.locale}.png`) });
-      emit({ event: "retry_status", ...base, state: "recovered", attempt: 2, max_attempts: 4, error_kind: "connection" });
-      await expect(page.getByRole("status", { name: scenario.retrying, exact: true })).toHaveCount(0);
-      expect(errors).toEqual([]);
-    } finally {
-      await page.close();
-    }
-  }
-});
-
 test.describe("answer order", () => {
   test.use({ viewport: { width: 1440, height: 1000 } });
 
-  test("keeps closed, hosted-tool, legacy cumulative, and merge_next answer order across paths and widths", async ({ context }, info) => {
+  test("handles retry progress, copy/quote while streaming, and closed/hosted-tool/legacy/merge_next ordering", async ({ context }) => {
     test.setTimeout(120_000);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+
+    for (const scenario of [
+      { locale: "en", width: 1440, working: /^Thinking(?: \d.*)?$/, waiting: /Connection failed Retry in [1-9][0-9]*s/, retrying: "Connection failed Retrying" },
+      { locale: "zh-CN", width: 390, working: "思考中", waiting: /连接失败 [1-9][0-9]*s 后重试/, retrying: "连接失败 重试中" },
+    ]) {
+      const page = await context.newPage();
+      try {
+        await page.setViewportSize({ width: scenario.width, height: 900 });
+        await page.clock.install();
+        const { emit, errors } = await openThread(page, [], scenario.locale);
+        emit({ event: "user_message", ...base, text: "Retry fixture", starts_turn: true, active_turn_id: turnId });
+        await expect(page.getByText("Retry fixture", { exact: true })).toBeVisible();
+        emit({ event: "goal_status", ...base, status: "running", started_at: Date.now() / 1000 });
+        await expect(page.getByRole("status", { name: scenario.working })).toHaveText(scenario.working);
+        emit({ event: "retry_status", ...base, state: "waiting", attempt: 1, max_attempts: 4, error_kind: "connection", retry_after_s: 30 });
+        await expect(page.getByRole("status", { name: scenario.waiting })).toBeVisible();
+        await page.clock.fastForward(30_000);
+        await expect(page.getByRole("status", { name: scenario.retrying, exact: true })).toBeVisible();
+        emit({ event: "retry_status", ...base, state: "recovered", attempt: 2, max_attempts: 4, error_kind: "connection" });
+        await expect(page.getByRole("status", { name: scenario.retrying, exact: true })).toHaveCount(0);
+        expect(errors).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }
+
+    for (const width of [1440, 390]) {
+      const page = await context.newPage();
+      try {
+        await page.setViewportSize({ width, height: 900 });
+        const { emit, errors } = await openThread(page);
+        emit(
+          { event: "user_message", ...base, text: "Check this", starts_turn: true, active_turn_id: turnId },
+          { event: "message", ...base, turn_seq: 1, kind: "tool_hint", text: "read_file(first)" },
+          { event: "delta", ...base, stream_id: "first", turn_seq: 2, text: "First answer" },
+        );
+        const first = page.getByText("First answer", { exact: true });
+        const row = page.locator("[data-thread-display-unit]").filter({ has: first });
+        const copy = row.getByRole("button", { name: "Copy", exact: true });
+        await first.hover();
+        await expect(copy).toHaveCount(0);
+        await expect(row.locator("[data-assistant-selectable]")).toHaveCount(0);
+        emit({ event: "stream_end", ...base, stream_id: "first", turn_seq: 3, resuming: true });
+        if (width >= 768) await expect(row.locator("[data-message-side-actions]")).toHaveCSS("opacity", "1");
+        await expect(copy).toBeVisible();
+        emit(
+          { event: "message", ...base, turn_seq: 4, kind: "tool_hint", text: "read_file(next)" },
+          { event: "delta", ...base, stream_id: "second", turn_seq: 5, text: "Still writing" },
+        );
+        await expect(page.getByText("Still writing", { exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Stop response" })).toBeVisible();
+        await copy.click();
+        await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("First answer");
+        // The reveal animation replaces its temporary spans with text nodes, clearing a selection on them.
+        await expect(row.locator("[data-stream-blur-unit]")).toHaveCount(0);
+        await first.dblclick({ position: { x: 10, y: 10 } });
+        expect(await page.evaluate(() => getSelection()?.toString().trim())).toBe("First");
+        const addQuote = page.getByRole("button", { name: "Add quote and keep reading" });
+        await expect(addQuote).toBeVisible();
+        await addQuote.click();
+        await expect(page.getByLabel("Quoted context")).toHaveText("First");
+        expect(errors).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }
+
     for (const path of ["callback", "cached return"] as const) {
       const page = await context.newPage();
       try {
@@ -117,15 +155,12 @@ test.describe("answer order", () => {
           { event: "stream_end", ...base, stream_id: "empty-two", turn_seq: 8, resuming: true, response_sources: [source] },
         );
         if (path === "cached return") await page.getByRole("button", { name: "Switch topic" }).click();
-        // The late final snapshot belongs to the first row, not the latest row.
         emit({ event: "stream_end", ...base, stream_id: "first", turn_seq: 9, text: "Earlier answer", response_sources: [] });
         await expectAnswerOrder(page);
         await expect(page.getByRole("button", { name: "Stop response" })).toBeVisible();
-        await page.screenshot({ path: info.outputPath(`answer-order-${path.replace(" ", "-")}.png`) });
         emit({ event: "turn_end", ...base, turn_seq: 10 });
         await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0);
         emit({ event: "delta", ...base, stream_id: "late", turn_seq: 11, text: "Obsolete answer" });
-        // Ordered WebSocket processing: a subsequent new-turn frame is the barrier.
         emit({ event: "message", chat_id: chatId, turn_id: "new-turn", text: "Next turn" });
         await expect(page.getByText("Next turn", { exact: true })).toBeVisible();
         await expect(page.getByText("Obsolete answer", { exact: true })).toHaveCount(0);
@@ -168,10 +203,9 @@ test.describe("answer order", () => {
       }
     }
 
-    for (const width of [1440, 390]) {
+    {
       const page = await context.newPage();
       try {
-        await page.setViewportSize({ width, height: 1000 });
         const { errors } = await openThread(page, [
           { event: "stream_end", ...base, stream_id: "legacy", turn_seq: 2, text: "First ", resuming: true, merge_next: true },
           { event: "message", ...base, turn_seq: 3, kind: "tool_hint", text: "web_search(query)" },
@@ -180,21 +214,20 @@ test.describe("answer order", () => {
         ]);
         const first = page.getByText("First", { exact: true });
         const last = page.getByText("last", { exact: true });
-        await expect(first).toHaveCount(1);
-        await expect(last).toHaveCount(1);
-        await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0);
-        const lastBlock = last.locator("xpath=ancestor::*[@data-thread-display-unit]");
-        await lastBlock.hover();
-        if (width === 390) await lastBlock.getByRole("button", { name: "Message actions" }).click();
-        const controls = width === 390 ? page.locator("[data-message-mobile-sheet]") : lastBlock;
-        await controls.locator("[data-message-block-activity-action]").click();
-        const tool = page.getByText(/Searched the web/).first();
-        await expect(tool).toBeVisible();
-        const [firstNode, lastNode] = await Promise.all([first.elementHandle(), last.elementHandle()]);
-        expect(await tool.evaluate((node, [before, after]) => (
-          !!(before.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)
-          && !!(node.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING)
-        ), [firstNode!, lastNode!])).toBe(true);
+        await page.getByRole("button", { name: /^Worked/ }).click();
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 1000 });
+          await expect(first).toHaveCount(1);
+          await expect(last).toHaveCount(1);
+          await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0);
+          const tool = page.getByText(/Searched web/).first();
+          await expect(tool).toBeVisible();
+          const [firstNode, lastNode] = await Promise.all([first.elementHandle(), last.elementHandle()]);
+          expect(await tool.evaluate((node, [before, after]) => (
+            !!(before.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)
+            && !!(node.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING)
+          ), [firstNode!, lastNode!])).toBe(true);
+        }
         expect(errors).toEqual([]);
       } finally {
         await page.close();
@@ -229,7 +262,8 @@ test.describe("answer order", () => {
     }
   });
 
-  test("shows only real reasoning across restored history, assistant-only runs, empty tool-only replays, and reconnect", async ({ context }) => {
+  test("handles real reasoning, Markdown image placement, rewritten hosted-tool images, and in-place file edits", async ({ context }) => {
+    test.setTimeout(120_000);
     {
       const page = await context.newPage();
       try {
@@ -249,15 +283,15 @@ test.describe("answer order", () => {
         await expect(wheel).toContainText("beta");
         await expect(page.getByTestId("agent-activity-content")).toHaveCount(0);
         await expect(page.getByText("思考过程", { exact: true })).toHaveCount(0);
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         await page.getByRole("button", { name: "Switch topic" }).click();
         await expect(page.getByText("检查工具", { exact: true })).toHaveCount(0);
         await page.getByRole("button", { name: "Switch topic" }).click();
         await expect(wheel).toContainText("beta");
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         await dropAndReconnect();
         await expect(wheel).toContainText("beta");
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
 
         emit(
           { event: "delta", ...base, stream_id: "empty", turn_seq: 6, text: "过期内容" },
@@ -267,13 +301,13 @@ test.describe("answer order", () => {
         );
         await expect(page.getByText("最终答案", { exact: true })).toHaveCount(1);
         await expect(wheel).toContainText("真正的推理");
-        await page.getByRole("button", { name: /^处理中/ }).click();
+        await page.getByRole("button", { name: /^思考中/ }).click();
         await expect(page.getByText("真正的推理", { exact: true })).toHaveCount(1);
         const activity = await page.getByTestId("agent-activity-content").textContent();
         expect(activity).toContain("网页");
         expect(activity).toContain("真正的推理");
         expect(activity!.indexOf("网页")).toBeLessThan(activity!.indexOf("真正的推理"));
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(1);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(1);
         await expect(page.getByText("过期内容", { exact: true })).toHaveCount(0);
         expect(errors).toEqual([]);
       } finally {
@@ -295,24 +329,23 @@ test.describe("answer order", () => {
         const answer = page.getByRole("paragraph").filter({ hasText: /^Previous automation answer$/ });
         await expect(answer).toBeVisible();
         const answerLeft = (await answer.boundingBox())!.x;
-        await answer.hover();
         await page.getByRole("button", { name: /^Worked/ }).click();
-        const completed = page.getByRole("button", { name: /Collapse activity details/ });
-        const icon = (await completed.locator("svg").boundingBox())!;
+        const completed = page.getByRole("button", { name: /Collapse activity/ });
+        const icon = (await completed.locator('svg[data-icon="trajectory-mini-graph"]').boundingBox())!;
         expect(icon.x).toBeCloseTo(answerLeft, 0);
-        const guide = (await page.locator("[data-contextual-activity-guide]").boundingBox())!;
-        expect(guide.x).toBeCloseTo(icon.x + icon.width / 2, 0);
+        const rail = (await page.getByTestId("trajectory-graph-svg").boundingBox())!;
+        expect(rail.x).toBeGreaterThanOrEqual(answerLeft - 2);
         await completed.click();
         emit({ event: "goal_status", ...base, status: "running", started_at: Date.now() / 1000 });
-        const working = page.getByRole("status", { name: /^Working for / });
+        const working = page.getByRole("status", { name: /^Thinking/ });
         await expect(working).toBeVisible();
         expect((await working.locator("svg").boundingBox())!.x).toBeCloseTo(answerLeft, 0);
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         emit({ event: "message", ...base, turn_seq: 2, kind: "tool_hint", text: "web_search({\"query\":\"alpha\"})" });
         await expect(page.getByTestId("latest-activity-wheel")).toContainText("alpha");
-        await page.getByRole("button", { name: /^Working for / }).click();
+        await page.getByRole("button", { name: /^Searching web/ }).click();
         await expect(page.getByTestId("agent-activity-content")).toContainText("web");
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         expect(errors).toEqual([]);
       } finally {
         await page.close();
@@ -330,10 +363,10 @@ test.describe("answer order", () => {
         await page.getByRole("button", { name: "已处理" }).click();
         await expect(page.getByTestId("agent-activity-content")).toContainText("网页");
         await expect(page.getByText("思考过程", { exact: true })).toHaveCount(0);
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         await page.getByRole("button", { name: "Rebuild subscription" }).click();
         await expect(page.getByTestId("agent-activity-content")).toContainText("网页");
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         emit(
           { event: "goal_status", ...base, status: "running", started_at: 100 },
           { event: "delta", ...base, stream_id: "empty", turn_seq: 4, text: "过期内容" },
@@ -341,19 +374,16 @@ test.describe("answer order", () => {
         );
         await expect(page.getByText("恢复后的答案", { exact: true })).toHaveCount(1);
         await expect(page.getByText("过期内容", { exact: true })).toHaveCount(0);
-        await expect(page.getByTestId("activity-reasoning-marker")).toHaveCount(0);
+        await expect(page.getByTestId("trajectory-reasoning-row")).toHaveCount(0);
         expect(errors).toEqual([]);
       } finally {
         await page.close();
       }
     }
-  });
-
-  test("preserves Markdown image caption placement, rewritten images before hosted tools, and in-place file edits", async ({ browser, baseURL }, info) => {
     {
-      const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
+      const page = await context.newPage();
       try {
-        const page = await context.newPage();
+        await page.setViewportSize({ width: 390, height: 844 });
         const { emit } = await openThread(page);
         let release!: () => void;
         const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -375,13 +405,13 @@ test.describe("answer order", () => {
         await expect(image).toHaveJSProperty("naturalHeight", 300);
         expect(await captionOffset()).toBeCloseTo(before, 0);
       } finally {
-        await context.close();
+        await page.close();
       }
     }
     {
-      const context = await browser.newContext({ baseURL, viewport: { width: 1440, height: 1000 } });
+      const page = await context.newPage();
       try {
-        const page = await context.newPage();
+        await page.setViewportSize({ width: 1440, height: 1000 });
         const { emit, errors } = await openThread(page);
         await page.route("**/api/media/**", (route) => route.fulfill({ contentType: "image/png", body: Buffer.from(
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j5hUAAAAASUVORK5CYII=", "base64",
@@ -401,25 +431,21 @@ test.describe("answer order", () => {
         const units = page.locator("[data-thread-display-unit]");
         const imageIndex = await units.evaluateAll((elements) => elements.findIndex((element) => element.querySelector('img[alt="plot"]')));
         const texts = await units.allTextContents();
-        const toolIndex = texts.findIndex((text) => text.includes("Searching the web"));
+        const toolIndex = texts.findIndex((text) => text.includes("Searching web"));
         expect(imageIndex).toBeLessThan(toolIndex);
         expect(toolIndex).toBeLessThan(texts.findIndex((text) => text.includes("After tool.")));
-        await page.screenshot({ path: info.outputPath("hosted-tool-image.png") });
         emit({ event: "turn_end", ...base, turn_seq: 6 });
         await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0);
         await expect(image).toHaveCount(1);
         await expect(page.getByText("After tool.", { exact: true })).toHaveCount(1);
         expect(errors).toEqual([]);
       } finally {
-        await context.close();
+        await page.close();
       }
     }
-    // Exercise the socket projection as well as the row: the content can change
-    // while the net counters stay exactly the same.
     {
-      const context = await browser.newContext({ baseURL });
+      const page = await context.newPage();
       try {
-        const page = await context.newPage();
         await page.addInitScript(() => localStorage.setItem("nanobot-webui.settings-preferences", JSON.stringify({ fileEditDisplayMode: "collapsed_diff" })));
         const { emit, errors } = await openThread(page);
         emit({ event: "user_message", ...base, text: "Update timeout", starts_turn: true, active_turn_id: turnId });
@@ -430,7 +456,6 @@ test.describe("answer order", () => {
         await toggle.click();
         const diff = page.getByTestId("file-edit-diff");
         await expect(diff.getByText("timeout = 10", { exact: true })).toBeVisible();
-        // An interim answer separates activity surfaces, but does not start a new turn.
         emit({ event: "delta", ...base, stream_id: "progress", turn_seq: 3, text: "Checking the timeout." },
           { event: "stream_end", ...base, stream_id: "progress", turn_seq: 4, resuming: true });
         await expect(page.getByText("Checking the timeout.", { exact: true })).toBeVisible();
@@ -440,9 +465,19 @@ test.describe("answer order", () => {
         await expect(diff.getByText("timeout = 30", { exact: true })).toBeVisible();
         await expect(diff.getByText("timeout = 5", { exact: true })).toBeVisible();
         await expect(page.getByTestId("activity-diff-pair")).toHaveText("+1-1");
+        const composer = (await page.locator(".thread-composer-surface").boundingBox())!;
+        const liveShell = (await page.locator(".activity-shell").boundingBox())!;
+        expect(Math.abs(liveShell.x - composer.x)).toBeLessThanOrEqual(1);
+        expect(Math.abs(liveShell.width - composer.width)).toBeLessThanOrEqual(1);
+        emit({ event: "turn_end", ...base, turn_seq: 6 });
+        await expect(page.locator("button[data-thread-disclosure]")).toHaveCount(0);
+        const pinnedShell = (await page.locator(".activity-shell").boundingBox())!;
+        expect(Math.abs(pinnedShell.x - composer.x)).toBeLessThanOrEqual(1);
+        expect(Math.abs(pinnedShell.width - composer.width)).toBeLessThanOrEqual(1);
         expect(errors).toEqual([]);
+        await page.evaluate(() => localStorage.removeItem("nanobot-webui.settings-preferences"));
       } finally {
-        await context.close();
+        await page.close();
       }
     }
   });

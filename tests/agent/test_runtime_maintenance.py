@@ -4,15 +4,18 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from nanobot.agent.runner import AgentRunResult
+from agent.session_helpers import run_cron_job, stop_loop
+from nanobot.agent.subagent import ScheduledTaskResult
+from nanobot.agent.tools.context import current_request_context
 from nanobot.bus.events import InboundMessage
+from nanobot.bus.outbound_events import TurnFailureNotice
 from nanobot.bus.runtime_events import RuntimeModelChanged
 from nanobot.command.results import message_text
+from nanobot.cron.bound_runner import run_bound_cron_job
 from nanobot.cron.service import CronService
 from nanobot.cron.types import CronSchedule
 from nanobot.execution import processes
@@ -21,16 +24,15 @@ from nanobot.runtime_admission import RuntimeBusyError, RuntimeMaintenanceError
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.triggers.local_runner import run_local_trigger_queue
 from nanobot.triggers.local_store import LocalTriggerStore
-from nanobot.utils.llm_runtime import LLMRuntime
 
 
 @asynccontextmanager
 async def _make_agent(loop_factory):
     loop = loop_factory()
-    loop.provider.provider_name = "test"
-    loop.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="done"))
-    loop.provider.can_resume_conversation_state.return_value = False
-    loop.provider.aclose = AsyncMock()
+    loop.runtime_resolver.runtime.provider.provider_name = "test"
+    loop.runtime_resolver.runtime.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="done"))
+    loop.runtime_resolver.runtime.provider.can_resume_conversation_state.return_value = False
+    loop.runtime_resolver.runtime.provider.aclose = AsyncMock()
     try:
         yield loop
     finally:
@@ -38,13 +40,8 @@ async def _make_agent(loop_factory):
         await loop.aclose()
 
 
-def message(content="hello", *, kind=None):
-    metadata = {}
-    if kind == "cron":
-        metadata = {"_cron_trigger": {"job_id": "job", "run_id": "run"}}
-    elif kind == "trigger":
-        metadata = {"_local_trigger": {"trigger_id": "trigger", "delivery_id": "delivery"}}
-    return InboundMessage("cli", "user", "direct", content, metadata=metadata)
+def message(content="hello"):
+    return InboundMessage("cli", "user", "direct", content)
 
 
 async def settle(agent):
@@ -54,7 +51,6 @@ async def settle(agent):
 
 
 async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_factory, monkeypatch):
-    # 1. Idle maintenance refuses all new work and abort restores normal admission
     async with _make_agent(loop_factory) as agent:
         background = asyncio.sleep(0)
         with pytest.raises(ValueError, match="abort"):
@@ -65,17 +61,15 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                     await agent.process_direct("not accepted")
                 with pytest.raises(RuntimeMaintenanceError):
                     await agent.discard_session("cli:direct")
-                for kind in ("cron", "trigger"):
-                    with pytest.raises(RuntimeMaintenanceError):
-                        await agent.submit_automation_turn(message(kind=kind))
                 with pytest.raises(RuntimeMaintenanceError):
-                    await agent.subagents.spawn("not accepted")
+                    await agent._enqueue_session_message(message())
                 with pytest.raises(RuntimeMaintenanceError):
                     agent.schedule_background(background)
                 assert inspect.getcoroutinestate(background) == inspect.CORO_CLOSED
                 assert agent.bus.inbound_size == 0
                 assert not agent._pending_queues
-                assert agent.sessions.get_existing("cli:direct") is None
+                assert agent.sessions.state.peek_header("cli:direct") is None
+                assert agent.sessions.read_session_snapshot("cli:direct") is None
                 with pytest.raises(RuntimeMaintenanceError):
                     with agent.maintenance():
                         pytest.fail("duplicate maintenance was admitted")
@@ -85,7 +79,6 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
         response = await agent.process_direct("accepted after abort")
         assert response.content == "done"
 
-    # 2. Direct turn (normal completion & cancellation) stays busy through final notification
     for cancel in (False, True):
         async with _make_agent(loop_factory) as agent:
             entered, release, notifying, notified = (asyncio.Event() for _ in range(4))
@@ -103,7 +96,7 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                     await _nd.wait()
                 await _o(msg, key, status, *args, **kwargs)
 
-            agent.provider.chat_stream_with_retry.side_effect = reply
+            agent.runtime_resolver.runtime.provider.chat_stream_with_retry.side_effect = reply
             agent.runtime_event_publisher.run_status_changed = notify
             task = asyncio.create_task(agent.process_direct("work"))
             try:
@@ -140,7 +133,6 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-    # 3. Dequeue and inline dispatch have no false idle gap
     async with _make_agent(loop_factory) as agent:
         entered, release = asyncio.Event(), asyncio.Event()
         outcomes = []
@@ -190,25 +182,25 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
-    # 4. Rejected input keeps failure delivery owned
     async with _make_agent(loop_factory) as agent:
-        entered, release = asyncio.Event(), asyncio.Event()
+        notice = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
 
         async def reject(msg):
             raise SessionConflictError("session changed before admission")
 
-        async def fail(**kwargs):
-            entered.set()
+        async def hold_delivery(msg):
+            notice.set_result(msg.event)
             await release.wait()
 
         with monkeypatch.context() as mp:
             mp.setattr(agent, "_dispatch_inbound", reject)
-            mp.setattr(agent.turn_delivery_factory, "unrouted", lambda *args: SimpleNamespace(fail=fail))
+            mp.setattr(agent.bus, "publish_outbound", hold_delivery)
             await agent.bus.publish_inbound(message())
             consumer = asyncio.create_task(agent.run())
             try:
                 async with asyncio.timeout(3):
-                    await entered.wait()
+                    assert await notice == TurnFailureNotice("internal")
                 assert agent.bus.inbound_size == 0
                 assert not agent._active_tasks
                 with pytest.raises(RuntimeBusyError):
@@ -220,8 +212,7 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                 await asyncio.gather(consumer, return_exceptions=True)
 
 
-async def test_background_tasks_events_and_subagent_ownership(loop_factory, monkeypatch):
-    # 1. Scheduled background work blocks maintenance before it starts and while running
+async def test_background_tasks_and_events_ownership(loop_factory, monkeypatch):
     async with _make_agent(loop_factory) as agent:
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -246,7 +237,6 @@ async def test_background_tasks_events_and_subagent_ownership(loop_factory, monk
             await agent._check_expired_sessions_if_due()
             assert not agent._background_tasks
 
-    # 2. Queued event dispatch and subscriber-spawned background work cannot be overtaken
     async with _make_agent(loop_factory) as agent:
         entered, release = asyncio.Event(), asyncio.Event()
         background_finished = asyncio.Event()
@@ -279,40 +269,8 @@ async def test_background_tasks_events_and_subagent_ownership(loop_factory, monk
             assert background_finished.is_set()
             assert not agent.bus.has_pending_events
 
-    # 3. Subagent execution and its exec cleanup are both busy
-    async with _make_agent(loop_factory) as agent:
-        manager = agent.subagents
-        manager.runner.run = AsyncMock(return_value=AgentRunResult(messages=[], final_content="finished"))
-        runtime = LLMRuntime.capture(agent.provider, "test-model", context_window_tokens=4096)
-        await manager.spawn("child", runtime=runtime)
-        cleaning, release = asyncio.Event(), asyncio.Event()
-        original = agent._exec_session_manager.terminate_by_owner
-
-        async def cleanup(owner):
-            cleaning.set()
-            await release.wait()
-            return await original(owner)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(agent._exec_session_manager, "terminate_by_owner", cleanup)
-            try:
-                with pytest.raises(RuntimeBusyError):
-                    with agent.maintenance():
-                        pytest.fail("subagent was missed")
-                async with asyncio.timeout(3):
-                    await cleaning.wait()
-                with pytest.raises(RuntimeBusyError):
-                    with agent.maintenance():
-                        pytest.fail("subagent cleanup was missed")
-            finally:
-                release.set()
-                await manager.close()
-                await agent.bus.drain()
-        assert not manager.has_pending_work
-
 
 async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, monkeypatch):
-    # 1. Async idle scan keeps storage work owned
     async with _make_agent(loop_factory) as agent:
         agent.settings_store.update(session_ttl_minutes=15)
         entered, release = asyncio.Event(), asyncio.Event()
@@ -337,7 +295,6 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
         with agent.maintenance():
             assert agent.bus.admission.paused
 
-    # 2. Disabled idle scan does not block maintenance on storage
     async with _make_agent(loop_factory) as agent:
         agent.settings_store.update(session_ttl_minutes=0)
         reading, release = asyncio.Event(), asyncio.Event()
@@ -359,7 +316,6 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
                 release.set()
                 await scan
 
-    # 3. Idle tick without due work (disabled or not-due) keeps maintenance available
     for ttl, next_check in ((0, 0), (15, float("inf"))):
         async with _make_agent(loop_factory) as agent:
             agent.settings_store.update(session_ttl_minutes=ttl)
@@ -398,7 +354,6 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
                     consumer.cancel()
                     await asyncio.gather(consumer, return_exceptions=True)
 
-    # 4. Idle storage scan does not delay /stop while remaining owned against maintenance
     async with _make_agent(loop_factory) as agent:
         agent.settings_store.update(session_ttl_minutes=15)
         model_started, scan_started, release_scan = (asyncio.Event() for _ in range(3))
@@ -413,7 +368,7 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
             await release_scan.wait()
             return await original_list()
 
-        agent.provider.chat_stream_with_retry = chat
+        agent.runtime_resolver.runtime.provider.chat_stream_with_retry = chat
         with monkeypatch.context() as mp:
             mp.setattr(agent.sessions.state, "list_session_activity", list_activity)
             consumer = asyncio.create_task(agent.run())
@@ -435,10 +390,8 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
                         pytest.fail("pending idle scan was mistaken for an idle runtime")
             finally:
                 release_scan.set()
-                agent.stop()
-                await asyncio.wait_for(consumer, timeout=5)
+                await stop_loop(agent, consumer, timeout=5)
 
-    # 5. Idle tick during maintenance does not start scan
     async with _make_agent(loop_factory) as agent:
         agent.settings_store.update(session_ttl_minutes=15)
 
@@ -455,7 +408,6 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
                 check.assert_not_awaited()
                 assert not agent._background_tasks
 
-    # 6. Idle scan is single-flight and drains spawned child work (both success and failure)
     for scan_fails in (False, True):
         async with _make_agent(loop_factory) as agent:
             agent.settings_store.update(session_ttl_minutes=15)
@@ -487,7 +439,7 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
                     assert not closing.done()
                     release.set()
                     await asyncio.wait_for(child_started.wait(), timeout=3)
-                    done, _ = await asyncio.wait((closing,), timeout=0.05)
+                    done, _ = await asyncio.wait((closing,), timeout=0.02)
                     assert not done
                     assert not agent._idle_compact_check_running
                 finally:
@@ -499,7 +451,6 @@ async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, mon
 
 
 async def test_exec_session_startup_detached_and_cleanup_ownership(loop_factory, tmp_path, monkeypatch):
-    # 1. Cancelled exec startup stays busy until cleanup finishes
     async with _make_agent(loop_factory) as agent:
         manager = agent._exec_session_manager
         entered, cancelling, release = (asyncio.Event() for _ in range(3))
@@ -539,13 +490,12 @@ async def test_exec_session_startup_detached_and_cleanup_ownership(loop_factory,
         with agent.maintenance():
             assert not manager.has_pending_work
 
-    # 2. Detached real exec blocks maintenance without being killed until it exits
     async with _make_agent(loop_factory) as agent:
         manager = agent._exec_session_manager
         session_id, result = await manager.start(
             command=[sys.executable, "-I", "-c", "import sys; print('ready', flush=True); sys.stdin.readline()"],
             cwd=str(tmp_path), env=dict(os.environ), timeout=10, shell_program=None,
-            login=False, yield_time_ms=100, max_output_chars=1000, owner_session_key="cli:direct",
+            login=False, yield_time_ms=50, max_output_chars=1000, owner_session_key="cli:direct",
         )
         assert not result.done
         with pytest.raises(RuntimeBusyError):
@@ -560,7 +510,6 @@ async def test_exec_session_startup_detached_and_cleanup_ownership(loop_factory,
         with agent.maintenance():
             assert not manager.has_pending_work
 
-    # 3. Exec cleanup stays owned through failure and retry across all termination entry points
     for operation in ("close_all", "terminate_by_owner", "discard_session"):
         async with _make_agent(loop_factory) as agent:
             manager = agent._exec_session_manager
@@ -615,7 +564,6 @@ async def test_exec_session_startup_detached_and_cleanup_ownership(loop_factory,
                     await asyncio.gather(task, return_exceptions=True)
                     await manager.close_all()
 
-    # 4. Cancelled exec close keeps unfinished cleanup owned
     async with _make_agent(loop_factory) as agent:
         manager = agent._exec_session_manager
         session_id, _ = await manager.start(
@@ -655,7 +603,6 @@ async def test_exec_session_startup_detached_and_cleanup_ownership(loop_factory,
 
 
 async def test_cron_and_local_trigger_maintenance_pause(loop_factory, tmp_path):
-    # 1. Cron timer waits without consuming during maintenance, refuses manual run, handles stop vs resume
     for stop in (False, True):
         case_dir = tmp_path / f"cron_{stop}"
         case_dir.mkdir()
@@ -687,7 +634,7 @@ async def test_cron_and_local_trigger_maintenance_pause(loop_factory, tmp_path):
                     await asyncio.sleep(0)
                     assert not ran.is_set() and not timer.done()
                     with pytest.raises(RuntimeMaintenanceError):
-                        await cron.run_job(job.id, force=True)
+                        await run_cron_job(cron, job.id, force=True)
                     assert cron.store_path.read_bytes() == before
                     if stop:
                         cron.stop()
@@ -710,7 +657,6 @@ async def test_cron_and_local_trigger_maintenance_pause(loop_factory, tmp_path):
                 if timer is not None:
                     await asyncio.gather(timer, return_exceptions=True)
 
-    # 2. Local trigger intake does not claim deliveries until maintenance is released
     trig_dir = tmp_path / "triggers"
     trig_dir.mkdir()
     async with _make_agent(loop_factory) as agent:
@@ -719,15 +665,17 @@ async def test_cron_and_local_trigger_maintenance_pause(loop_factory, tmp_path):
         delivery = store.enqueue(trigger.id, "work")
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def submit(msg):
+        async def run_check(prompt, **kwargs):
             entered.set()
             await release.wait()
+            return ScheduledTaskResult("subagent:check", "")
 
+        agent.subagents.run_scheduled_task = run_check
         worker = None
         try:
             with agent.maintenance():
                 worker = asyncio.create_task(run_local_trigger_queue(
-                    store=store, submit_turn=submit, is_channel_enabled=lambda name: True,
+                    store=store, subagents=agent.subagents, is_channel_enabled=lambda name: True,
                     poll_interval_s=0.01, admission=agent.bus.admission,
                 ))
                 await asyncio.sleep(0)
@@ -750,3 +698,149 @@ async def test_cron_and_local_trigger_maintenance_pause(loop_factory, tmp_path):
             if worker is not None:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_deleted_session_during_automation_does_not_deadlock_cron_triggers_or_maintenance(
+    loop_factory, tmp_path,
+):
+    cron_dir = tmp_path / "cron_deleted_session"
+    cron_dir.mkdir()
+    async with _make_agent(loop_factory) as agent:
+        dead_key = "websocket:cron-deleted"
+        healthy_key = "websocket:cron-healthy"
+        await agent.sessions.state.get(dead_key)
+        await agent.sessions.state.get(healthy_key)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def chat_cron(*args, **kwargs):
+            if "work on deleted session" in str(kwargs["messages"][-1]):
+                assert current_request_context().session_key != dead_key
+                started.set()
+                await release.wait()
+                return LLMResponse(content="stale cron reply")
+            return LLMResponse(content="healthy cron reply")
+
+        agent.runtime_resolver.runtime.provider.chat_stream_with_retry.side_effect = chat_cron
+        cron = CronService(
+            cron_dir / "cron/jobs.json",
+            lambda job: run_bound_cron_job(job, agent=agent, cron=cron),
+            admission=agent.bus.admission,
+        )
+        await cron.start()
+        dead_job = cron.add_job(
+            name="deleted-session-job",
+            schedule=CronSchedule(kind="every", every_ms=3600000),
+            message="work on deleted session",
+            session_key=dead_key,
+            origin_channel="websocket",
+            origin_chat_id="cron-deleted",
+        )
+        try:
+            dead_job.state.next_run_at_ms = 1
+            cron._save_store()
+            cron._arm_timer()
+
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(RuntimeBusyError):
+                with agent.maintenance():
+                    pytest.fail("active cron turn was missed")
+            healthy_job = cron.add_job(
+                name="healthy-session-job",
+                schedule=CronSchedule(kind="every", every_ms=3600000),
+                message="work on healthy session",
+                session_key=healthy_key,
+                origin_channel="websocket",
+                origin_chat_id="cron-healthy",
+            )
+            healthy_job.state.next_run_at_ms = 1
+            cron._save_store()
+
+            assert await agent.sessions.state.delete(dead_key)
+            release.set()
+
+            async with asyncio.timeout(5):
+                while (
+                    cron.get_job(dead_job.id).state.last_status != "error"
+                    or cron.get_job(healthy_job.id).state.last_status != "ok"
+                ):
+                    await asyncio.sleep(0.01)
+
+            notice = await asyncio.wait_for(agent.bus.consume_inbound(), 3)
+            assert notice.session_key == healthy_key
+            await agent._dispatch_inbound(notice)
+            await settle(agent)
+            with agent.maintenance():
+                assert agent.bus.admission.paused
+        finally:
+            release.set()
+            timer = cron._timer_task
+            cron.stop()
+            if timer is not None:
+                await asyncio.gather(timer, return_exceptions=True)
+
+    trig_dir = tmp_path / "trigger_deleted_session"
+    trig_dir.mkdir()
+    async with _make_agent(loop_factory) as agent:
+        dead_key = "websocket:trigger-deleted"
+        healthy_key = "websocket:trigger-healthy"
+        await agent.sessions.state.get(dead_key)
+        await agent.sessions.state.get(healthy_key)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def chat_trigger(*args, **kwargs):
+            if "first event" in str(kwargs["messages"][-1]):
+                assert current_request_context().session_key != dead_key
+                started.set()
+                await release.wait()
+                return LLMResponse(content="stale trigger reply")
+            return LLMResponse(content="healthy trigger reply")
+
+        agent.runtime_resolver.runtime.provider.chat_stream_with_retry.side_effect = chat_trigger
+        store = LocalTriggerStore(trig_dir)
+        dead_trigger = store.create(
+            name="dead", channel="websocket", chat_id="trigger-deleted", session_key=dead_key,
+        )
+        healthy_trigger = store.create(
+            name="healthy", channel="websocket", chat_id="trigger-healthy", session_key=healthy_key,
+        )
+        dead_delivery = store.enqueue(dead_trigger.id, "first event")
+        healthy_delivery = store.enqueue(healthy_trigger.id, "second event")
+        worker = asyncio.create_task(run_local_trigger_queue(
+            store=store,
+            subagents=agent.subagents,
+            is_channel_enabled=lambda _name: True,
+            poll_interval_s=0.01,
+            admission=agent.bus.admission,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(RuntimeBusyError):
+                with agent.maintenance():
+                    pytest.fail("active trigger batch was missed")
+            assert await agent.sessions.state.delete(dead_key)
+            release.set()
+
+            dead_run = store.runs_dir / f"{dead_delivery.id}.json"
+            healthy_run = store.runs_dir / f"{healthy_delivery.id}.json"
+            async with asyncio.timeout(5):
+                while (
+                    not dead_run.exists()
+                    or json.loads(dead_run.read_text())["status"] != "error"
+                    or not healthy_run.exists()
+                    or json.loads(healthy_run.read_text())["status"] != "ok"
+                ):
+                    await asyncio.sleep(0.01)
+
+            notice = await asyncio.wait_for(agent.bus.consume_inbound(), 3)
+            assert notice.session_key == healthy_key
+            await agent._dispatch_inbound(notice)
+            await settle(agent)
+            with agent.maintenance():
+                assert agent.bus.admission.paused
+                assert not list(store.inbox_dir.glob("*.json"))
+                assert not list(store.processing_dir.glob("*.json"))
+                assert not list(store.failed_dir.glob("*.json"))
+        finally:
+            release.set()
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)

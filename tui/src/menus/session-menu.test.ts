@@ -11,7 +11,6 @@ const sessions: SessionSummary[] = [
     handle: { id: "handle_one", name: "luma" },
     title: "API migration",
     preview: "Move authentication to the new client",
-    createdAt: "2026-08-12T10:00:00Z",
     updatedAt: "2026-08-13T10:00:00Z",
     runStartedAt: null,
     modelPreset: "Codex",
@@ -24,7 +23,6 @@ const sessions: SessionSummary[] = [
     handle: { id: "handle_two", name: "bime" },
     title: "Release checklist",
     preview: "Prepare the stable release",
-    createdAt: "2026-08-11T10:00:00Z",
     updatedAt: "2026-08-12T10:00:00Z",
     runStartedAt: null,
     modelPreset: null,
@@ -65,7 +63,6 @@ describe("SessionMenu", () => {
       "Release checklist",
     )
 
-    // Filtering by title, preview, and handle
     await withMenu(80, 18, async (setup, menu) => {
       menu.open(sessions, "one", 6, "Codex")
       await setup.renderOnce()
@@ -88,7 +85,6 @@ describe("SessionMenu", () => {
       }
     })
 
-    // Running animation and unread completion transitions
     await withMenu(80, 18, async (setup, menu) => {
       const running = {
         ...sessions[0]!,
@@ -113,7 +109,6 @@ describe("SessionMenu", () => {
       menu.hide()
     })
 
-    // Actionable session prioritization preserving keyboard selection across refresh
     await withMenu(80, 18, async (setup, menu) => {
       const running = {
         ...sessions[0]!,
@@ -138,7 +133,6 @@ describe("SessionMenu", () => {
       menu.hide()
     })
 
-    // Pointer hover vs keyboard selection stability
     await withMenu(80, 18, async (setup, menu) => {
       menu.open(sessions, "one", 6)
       await setup.renderOnce()
@@ -162,7 +156,6 @@ describe("SessionMenu", () => {
   })
 
   test("shows distinguishing workspace scopes, model overrides, and searchable previews", async () => {
-    // Distinguishing workspace scopes including duplicate basenames
     await withMenu(100, 18, async (setup, menu) => {
       const scoped = sessions.map((session) => ({
         ...session,
@@ -220,7 +213,6 @@ describe("SessionMenu", () => {
       expect(duplicates).toContain("backend/nanobot")
     })
 
-    // Model overrides and searchable previews
     await withMenu(80, 18, async (setup, menu) => {
       menu.open(sessions, "one", 6, "Codex")
       await setup.renderOnce()

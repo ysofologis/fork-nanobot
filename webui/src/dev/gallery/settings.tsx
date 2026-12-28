@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
 
 import { AdvancedSettings, networkSafetyFormFromPayload } from "@/components/settings/capabilities/SecuritySettings";
 import { ImageGenerationSettings, imageGenerationFormFromPayload } from "@/components/settings/capabilities/ImageGenerationSettings";
@@ -19,6 +20,7 @@ import { ProviderSearchList } from "@/components/settings/models/ProviderSearchL
 import { ReasoningEffortPicker } from "@/components/settings/models/ReasoningEffortPicker";
 import { OverviewSettings } from "@/components/settings/overview/OverviewSettings";
 import { SettingsSidebar } from "@/components/settings/SettingsSidebar";
+import { buildSettingsSearchItems } from "@/components/settings/settings-search-index";
 import { CatalogSkeleton } from "@/components/settings/shared/CatalogSkeleton";
 import { ModelIdPicker, ProviderPicker, ProviderPickerIcon } from "@/components/settings/shared/ModelControls";
 import { ProviderIcon } from "@/components/settings/shared/ProviderIcon";
@@ -38,7 +40,7 @@ import { Sample, StatePicker, type ComponentExample } from "./example";
 import { useGalleryTranslation } from "./i18n";
 
 const providers: SettingsPayload["providers"] = [
-  { name: "openai", label: "OpenAI", configured: true, auth_type: "api_key", model_catalog: "builtin", model_api_configurable: true,
+  { name: "openai", label: "OpenAI", configured: true, auth_type: "api_key", model_catalog: "builtin",
     request_apis: ["responses", "chat_completions"], provider_api_configurable: true },
   { name: "anthropic", label: "Anthropic", configured: true, auth_type: "api_key", model_catalog: "builtin", request_apis: ["anthropic_messages"] },
   { name: "openai_codex", label: "OpenAI Codex", configured: true, auth_type: "oauth", model_catalog: "builtin" },
@@ -63,7 +65,7 @@ export const settings: SettingsPayload = {
   transcription: { enabled: true, provider: "groq", provider_configured: true, model: "whisper-large-v3", language: null,
     max_duration_sec: 120, max_upload_mb: 25, providers: [{ name: "groq", label: "Groq", configured: true }] },
   runtime: { config_path: "config.json", workspace_path: "workspace", gateway_host: "127.0.0.1", gateway_port: 8765,
-    heartbeat: { enabled: true, interval_s: 1800 }, dream: { schedule: "0 3 * * *" } },
+    dream: { schedule: "0 3 * * *" } },
   advanced: { restrict_to_workspace: true, ssrf_whitelist_count: 0, webui_allow_local_service_access: true,
     webui_default_access_mode: "default", private_service_protection_enabled: true, mcp_server_count: 0,
     exec_enabled: true, exec_path_prepend_set: false, exec_path_append_set: false },
@@ -100,7 +102,7 @@ function ModelPickerPreview() {
       <SettingsRow title={t("settings.models.reasoningEffort", { ns: "common" })}><ReasoningEffortPicker token="" provider={undefined} model={model}
         savedValues={["low", "medium", "high"]} value={effort} onChange={setEffort} /></SettingsRow>
     </SettingsGroup>
-    <p role="status" className="text-xs text-muted-foreground">{provider} / {model} / {effort || t("settings.values.default", { ns: "common" })}{action ? ` · ${action.kind === "add" ? t("settings.providers.addProvider", { ns: "common" }) : t("controls.modelPickers.configure", { provider: action.provider })}` : ""}</p>
+    <p role="status" className="text-xs text-muted-foreground">{provider} / {model} / {effort || t("settings.values.default", { ns: "common" })}{action ? `, ${action.kind === "add" ? t("settings.providers.addProvider", { ns: "common" }) : t("controls.modelPickers.configure", { provider: action.provider })}` : ""}</p>
   </div>;
 }
 
@@ -122,7 +124,7 @@ function TimezonePreview() {
   return <div className="max-w-sm space-y-4"><TimezonePicker value={value} onChange={setValue} aria-label={t("settings.timezone.select", { ns: "common" })} />
     <p role="status" className="text-sm text-muted-foreground">{new Intl.DateTimeFormat(i18n.language, {
       timeZone: value, dateStyle: "medium", timeStyle: "short",
-    }).format(Date.UTC(2026, 0, 1, 12))} · {value}</p></div>;
+    }).format(Date.UTC(2026, 0, 1, 12))} ({value})</p></div>;
 }
 
 function TextEditorPreview() {
@@ -156,19 +158,23 @@ function LoadingPreview() {
   const { t } = useGalleryTranslation();
   const [layout, setLayout] = useState<"apps" | "channels" | "skills">("apps");
   return <><StatePicker label={t("controls.loading.layout")} value={layout} options={["apps", "channels", "skills"]} onChange={setLayout} />
-    <Sample label="CatalogSkeleton"><CatalogSkeleton label={t("controls.loading.catalog")} layout={layout} /></Sample>
+    <Sample label="CatalogSkeleton"><SettingsGroup><CatalogSkeleton label={t("controls.loading.catalog")} layout={layout} /></SettingsGroup></Sample>
     <div className="mt-6"><Sample label="SkeletonStatus"><SkeletonStatus label={t("settings.status.loading", { ns: "common" })} className="space-y-3">
       <div className="h-4 w-1/3 rounded bg-muted" /><div className="h-9 rounded-control bg-muted" />
     </SkeletonStatus></Sample></div></>;
 }
 
 function SidebarPreview() {
+  const { t: commonT } = useTranslation();
   const { t } = useGalleryTranslation();
   const [section, setSection] = useState<SettingsSectionKey>("models");
   const [pending, setPending] = useState(true);
   const [action, setAction] = useState<"back" | "logout" | "restart" | null>(null);
+  const searchItems = useMemo(() => buildSettingsSearchItems({ t: commonT, settings }), [commonT]);
   return <div className="flex min-h-96 flex-col gap-6 lg:flex-row">
     <SettingsSidebar activeSection={section} onSelectSection={setSection} restartPending={pending}
+      searchItems={searchItems}
+      onSelectSearchDestination={(destination) => setSection(destination.section)}
       onBackToChat={() => setAction("back")}
       onLogout={() => setAction("logout")}
       onRestart={() => { setPending(false); setAction("restart"); }} />
@@ -209,33 +215,87 @@ function RequestAPIPreview() {
 type Usage = NonNullable<SettingsPayload["usage"]>;
 const usage: Usage = (() => {
   const now = new Date();
-  const days: Usage["days"] = Array.from({ length: 30 }, (_, index) => {
-    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 29 + index));
-    const scale = index % 7 === 0 ? 0 : index % 5 + 1;
-    return { date: date.toISOString().slice(0, 10), input_tokens: scale * 4000, output_tokens: scale * 1000,
-      cache_read_tokens: scale * 2000, cache_write_tokens: 0, cache_read_observed_input_tokens: scale * 3000,
-      cache_write_observed_input_tokens: 0, total_tokens: scale * 5000, requests: scale * 2 };
+  const sourceEntry = (tokens: number, requests: number) => ({
+    input_tokens: Math.round(tokens * 0.84),
+    output_tokens: Math.round(tokens * 0.16),
+    cache_read_tokens: Math.round(tokens * 0.62),
+    cache_write_tokens: Math.round(tokens * 0.06),
+    cache_read_observed_input_tokens: Math.round(tokens * 0.78),
+    cache_write_observed_input_tokens: Math.round(tokens * 0.78),
+    total_tokens: tokens,
+    requests,
   });
-  const total = days.reduce((sum, day) => sum + day.total_tokens, 0);
-  return { days, total_tokens: total, total_tokens_30d: total, total_tokens_365d: total,
-    peak_day_tokens: Math.max(...days.map((day) => day.total_tokens)), current_streak_days: 3, longest_streak_days: 6,
-    active_days_30d: days.filter((day) => day.total_tokens > 0).length, requests_30d: days.reduce((sum, day) => sum + day.requests, 0),
-    model_days_30d: days.flatMap((day, index) => [
-      { provider: "openai", model: "gpt-5.4", share: 0.6, speed: 48 + index % 7 },
-      { provider: "anthropic", model: "claude-sonnet-4", share: 0.4, speed: 33 + index % 5 },
+  const days: Usage["days"] = Array.from({ length: 220 }, (_, index) => {
+    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 219 + index));
+    const scale = index % 9 === 0 ? 0 : Math.max(1, Math.round((Math.sin(index * 0.27) + Math.cos(index * 0.11) + 2.2) * (index > 160 ? 3.2 : 1.8)));
+    const units = scale * (index === 182 || index === 204 ? 26 : 1);
+    const totalTokens = units * 5000;
+    return {
+      date: date.toISOString().slice(0, 10),
+      ...sourceEntry(totalTokens, Math.max(1, units)),
+      cache_miss_tokens: units * 500,
+      cache_unknown_tokens: units * 300,
+      sources: totalTokens > 0 ? {
+        user: sourceEntry(Math.round(totalTokens * 0.94), Math.max(1, Math.round(units * 0.9))),
+        dream: sourceEntry(Math.round(totalTokens * 0.04), 1),
+        cron: sourceEntry(Math.round(totalTokens * 0.02), 1),
+      } : undefined,
+    };
+  });
+  const last30 = days.slice(-30);
+  const total30 = last30.reduce((sum, day) => sum + day.total_tokens, 0);
+  const totalAll = days.reduce((sum, day) => sum + day.total_tokens, 0);
+  const cacheRead30 = last30.reduce((sum, day) => sum + day.cache_read_tokens, 0);
+  const cacheObserved30 = last30.reduce((sum, day) => sum + day.cache_read_observed_input_tokens, 0);
+  const providerSummary = (provider: string, model: string, share: number, requests: number, measured: number, genMs: number, ttftMs: number) => {
+    const tokens = Math.round(total30 * share);
+    return {
+      provider, model, ...sourceEntry(tokens, requests),
+      reported_tokens: tokens, estimated_tokens: 0,
+      successful_requests: requests - 1, failed_requests: 1, reported_requests: requests, estimated_requests: 0,
+      measured_output_tokens: measured, generation_ms: genMs, ttft_ms: ttftMs, timed_requests: requests, duration_ms: genMs + ttftMs,
+    };
+  };
+  return {
+    days,
+    total_tokens: totalAll,
+    total_tokens_30d: total30,
+    total_tokens_365d: totalAll,
+    cache_read_tokens_30d: cacheRead30,
+    cache_read_observed_input_tokens_30d: cacheObserved30,
+    cache_read_rate_30d: cacheObserved30 > 0 ? cacheRead30 / cacheObserved30 : null,
+    peak_day_tokens: Math.max(...days.map((day) => day.total_tokens)),
+    requests_30d: last30.reduce((sum, day) => sum + day.requests, 0),
+    failed_requests_30d: 2,
+    providers_30d: [
+      providerSummary("openai", "gpt-5.4", 0.6, 220, 52_000, 940_000, 198_000),
+      providerSummary("anthropic", "claude-sonnet-4", 0.4, 140, 34_000, 810_000, 154_000),
+    ],
+    model_days_30d: last30.flatMap((day, index) => [
+      { provider: "openai", model: "gpt-5.4", share: 0.6, speed: 48 + (index % 7) },
+      { provider: "anthropic", model: "claude-sonnet-4", share: 0.4, speed: 33 + (index % 5) },
     ].map(({ provider, model, share, speed }) => {
-      const totalTokens = day.total_tokens * share;
+      const totalTokens = Math.round(day.total_tokens * share);
       const measured = Math.round(totalTokens * 0.4);
-      const generationMs = Math.round(measured / speed * 1000);
-      return { date: day.date, provider, model, total_tokens: totalTokens, measured_output_tokens: measured, generation_ms: generationMs, ttft_ms: Math.round(generationMs * 0.6), timed_requests: 1, cache_read_tokens: Math.round(totalTokens * 0.5), cache_read_observed_input_tokens: Math.round(totalTokens * 0.8) };
-    })) };
+      const generationMs = Math.round((measured / speed) * 1000);
+      return {
+        date: day.date, provider, model, total_tokens: totalTokens, measured_output_tokens: measured,
+        generation_ms: generationMs, ttft_ms: Math.round(generationMs * 0.6), timed_requests: 1,
+        cache_read_tokens: Math.round(totalTokens * 0.5), cache_read_observed_input_tokens: Math.round(totalTokens * 0.8),
+      };
+    })),
+  };
 })();
 
 function UsagePreview() {
   const { t } = useGalleryTranslation();
-  const [mode, setMode] = useState<"active" | "empty" | "unavailable">("active");
-  return <><StatePicker label={t("controls.usage.state")} value={mode} options={["active", "empty", "unavailable"]} onChange={setMode} />
-    <TokenUsageCard usage={mode === "unavailable" ? undefined : mode === "empty" ? { ...usage, days: [], model_days_30d: [] } : usage} timeZone="UTC" /></>;
+  const [mode, setMode] = useState<"active" | "loading" | "empty" | "unavailable">("active");
+  return <><StatePicker label={t("controls.usage.state")} value={mode} options={["active", "loading", "empty", "unavailable"]} onChange={setMode} />
+    <TokenUsageCard
+      usage={mode === "unavailable" || mode === "loading" ? undefined : mode === "empty" ? { ...usage, days: [], model_days_30d: [] } : usage}
+      loading={mode === "loading"}
+      timeZone="UTC"
+    /></>;
 }
 
 function OverviewPreview() {
@@ -407,9 +467,9 @@ export const settingsExamples: ComponentExample[] = [
   { title: "controls.loading.title", files: ["shared/CatalogSkeleton", "shared/SkeletonStatus"], Preview: LoadingPreview,
     description: "controls.loading.description", options: "controls.loading.options",
     code: '<CatalogSkeleton label="正在加载目录" layout="channels" />\n<SkeletonStatus label="正在加载设置" className="space-y-3">{skeletons}</SkeletonStatus>' },
-  { title: "controls.sidebar.title", files: ["SettingsSidebar"], Preview: SidebarPreview,
+  { title: "controls.sidebar.title", files: ["SettingsSidebar", "SettingsSidebarSearch"], Preview: SidebarPreview,
     description: "controls.sidebar.description", options: "controls.sidebar.options",
-    code: '<SettingsSidebar activeSection={section} onSelectSection={setSection} onBackToChat={back} onRestart={restart} restartPending />' },
+    code: '<SettingsSidebar activeSection={section} onSelectSection={setSection} searchItems={searchItems} onSelectSearchDestination={reveal} onBackToChat={back} onRestart={restart} restartPending />' },
   { title: "controls.providerSearch.title", files: ["models/ProviderSearchList"], Preview: ProviderSearchPreview,
     description: "controls.providerSearch.description", options: "controls.providerSearch.options",
     code: '<ProviderSearchList providers={providers} query={query} onQueryChange={setQuery} showBrandLogos={false} onSelect={select} onCustom={custom} onClose={close} />' },
@@ -419,7 +479,7 @@ export const settingsExamples: ComponentExample[] = [
   { title: "controls.requestAPI.title", files: ["models/ProviderAPIControl", "models/ModelAPIControl"], Preview: RequestAPIPreview,
     description: "controls.requestAPI.description", options: "controls.requestAPI.options",
     code: '<ProviderAPIControl value={api} onChange={setAPI} />\n<ModelAPIControl provider={provider} automaticAPI="responses" value={modelAPI} onChange={setModelAPI} />' },
-  { title: "controls.usage.title", files: ["TokenUsageCard", "TokenUsageDetails", "TokenUsageModelTrend"], Preview: UsagePreview,
+  { title: "controls.usage.title", files: ["TokenUsageCard", "TokenUsageDetails", "TokenUsageDailyComposition", "TokenUsageModelTrend", "TokenUsageSkeleton", "usage-chart"], Preview: UsagePreview,
     description: "controls.usage.description", options: "controls.usage.options",
     code: '<TokenUsageCard usage={usage} timeZone="UTC" />' },
   { title: "controls.overview.title", files: ["overview/OverviewSettings"], Preview: OverviewPreview,

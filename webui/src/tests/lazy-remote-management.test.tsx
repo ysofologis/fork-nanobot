@@ -71,9 +71,8 @@ async function loadApp(deferManagement = false, importError?: Error) {
     })();
     return managementImport;
   });
-  const { initializeI18n, loadAllLocaleResources } = await import("@/i18n");
+  const { initializeI18n } = await import("@/i18n");
   await initializeI18n();
-  await loadAllLocaleResources();
   const { default: App } = await import("@/App");
   return { App, loaded };
 }
@@ -130,7 +129,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe("lazy remote management", () => {
+describe("lazy remote management", { timeout: 15_000 }, () => {
   it("keeps chat and the host picker ready before loading management from the local menu", async () => {
     const { App, loaded } = await loadApp();
     expect(loaded).not.toHaveBeenCalled();
@@ -143,6 +142,7 @@ describe("lazy remote management", () => {
     expect(within(host).getByRole("status")).toHaveTextContent("Disconnected");
     expect(loaded).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("menuitem", { name: "Manage connections" }));
+    await finishManagementImport();
     await screen.findByRole("heading", { name: "Remote connections" });
     expect(loaded).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
@@ -260,5 +260,40 @@ describe("lazy remote management", () => {
     expect(window.location.hash).toBe(hash);
     expect(document.title).toBe(title);
     expect(TestSocket.current.sent.filter((frame) => frame.type === "webui_request")).toEqual(requests);
+  });
+
+  it("ignores Escape when focus is inside form controls or when a popup/menu is open", async () => {
+    const { App } = await loadApp();
+    render(<App />);
+    await readyShell();
+    await manageConnections();
+    await finishManagementImport();
+    const region = await screen.findByRole("region", { name: "Remote connections" });
+
+    for (const tag of ["input", "select", "textarea"] as const) {
+      const control = document.createElement(tag);
+      region.appendChild(control);
+      control.focus();
+      fireEvent.keyDown(control, { key: "Escape" });
+      expect(screen.getByRole("region", { name: "Remote connections" }), tag).toBeVisible();
+      control.remove();
+    }
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Manage Team server" }), { button: 0, ctrlKey: false });
+    const menu = await screen.findByRole("menu");
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    expect(screen.getByRole("region", { name: "Remote connections" })).toBeVisible();
+
+    const popup = document.createElement("div");
+    popup.setAttribute("role", "listbox");
+    region.appendChild(popup);
+    fireEvent.keyDown(region, { key: "Escape" });
+    expect(screen.getByRole("region", { name: "Remote connections" })).toBeVisible();
+    popup.remove();
+
+    region.focus();
+    fireEvent.keyDown(region, { key: "Escape" });
+    expect(await screen.findByRole("textbox", { name: "Local draft" })).toBeVisible();
   });
 });

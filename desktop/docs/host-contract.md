@@ -1,75 +1,110 @@
 # Native Host Contract
 
-This is a contributor reference for the boundary between the shared WebUI and the native desktop host. Users should not need this contract to run the app, but it explains why the desktop app can use native capabilities without turning the WebUI into Electron-specific code.
+nanobot desktop is a process host, not a second application frontend. Windows
+presents the shared WebUI in the installed Edge WebView2 Runtime; macOS uses the
+system WKWebView. Linux uses GTK 4 and WebKitGTK 6.0. All control nanobot
+through its public CLI.
 
-`desktop` is a native host shell around the shared WebUI build. The renderer must not import Electron directly. It receives a minimal bridge at `window.nanobotHost`.
+The [Linux source build](development.md#build-the-core-on-linux) has one
+GTK application ID per edition. Closing the window stops that profile's
+gateway. It passes both `--home` and `--config`, accepts IPv4 loopback only,
+and checks that the PID from gateway status owns **both** listening sockets
+before passing the bootstrap fragment to WebKit. Only same-origin navigation
+stays in the view. This first host has no tray, browser fallback or terminal discovery.
 
-## Runtime API
+GTK keeps its resize border and native window controls, but shares the
+WebUI's top row. The `nanobot-window/overlay` layout hint reserves the
+physical `--window-controls-left` and `--window-controls-right` insets,
+measured from GTK on each decoration layout change. The host supplies
+lengths, not selectors for individual WebUI controls. The existing
+`nanobotTitlebarDrag` signal identifies empty space only: the local
+WebView needs a recent native primary press in the top row. GTK handles
+double-click maximize/restore and starts a move only after the pointer
+crosses the system drag threshold.
 
-```ts
-type HostRuntimeInfo = {
-  surface: "native";
-  app_version: string;
-  engine_status: "starting" | "ready" | "restarting" | "stopped" | "crashed";
-  data_dir: string;
-  logs_dir: string;
-  config_path: string;
-  workspace_path: string;
-  python: string;
-  engine_transport?: "unix_socket";
-};
+## Host Responsibilities
 
-type HostSocketEvent =
-  | { id: string; type: "open" }
-  | { id: string; type: "message"; data: string }
-  | { id: string; type: "error"; message: string }
-  | { id: string; type: "close"; code?: number; reason?: string };
+- use the shipped macOS Python environment or bootstrap the private Windows
+  uv-managed Python and nanobot tool environment;
+- create the first config and default workspace under the platform data root;
+- pass the explicit config path thereafter and honor its workspace value;
+- start, stop, restart, and inspect the background gateway;
+- present the shared WebUI without copying or modifying its source;
+- expose only tray-native actions such as logs, directories, and autostart;
+- keep gateway and WebSocket listeners on loopback;
+- provide current-user discovery and attach-only terminal clients, with no
+  terminal-to-host start/stop/restart operations;
+- preserve user data through repair, upgrade, and app removal/default uninstall.
 
-type NanobotHost = {
-  getRuntimeInfo(): Promise<HostRuntimeInfo>;
-  restartEngine(): Promise<void>;
-  pickFolder(): Promise<string | null>;
-  openLogs(): Promise<void>;
-  exportDiagnostics(): Promise<string>;
-  checkForUpdates(): Promise<{ supported: boolean; message?: string }>;
-  openSocket(url: string): Promise<string>;
-  sendSocket(id: string, data: string): Promise<void>;
-  closeSocket(id: string): Promise<void>;
-  onSocketEvent(listener: (event: HostSocketEvent) => void): () => void;
-  onRuntimeStatus(listener: (status: HostRuntimeInfo["engine_status"]) => void): () => void;
-};
-```
+Native bridges handle window and file actions only. The host does not proxy WebSocket messages or implement agent, provider or tool behavior. Project folder selection uses the shared WebUI and gateway. The macOS WKWebView accepts only the exact local WebUI scheme, host, and effective port; main-frame external links leave the app for the default browser.
 
-## First Run
+A WebUI link is distinct from the host's **Open in Browser** command. Only HTTP(S) links activated from the local WebUI are eligible for browser handoff. Redirects, local media downloads, and desktop bootstrap parameters are not forwarded as ordinary links.
 
-The desktop host starts the private engine immediately. If the native data directory has no `config.json`, `nanobot desktop-gateway` creates one with defaults before serving the shared WebUI. Provider, model, credential, and login setup stay in WebUI settings instead of Electron-owned HTML.
+Generated document cards use the same gateway on all three platforms. The top-level local WebUI sends an opaque ticket, never a path or command. WebKit uses the `nanobotDocument` message handler; Windows uses WebView2's top-level message event. The host resolves the ticket over authenticated loopback before showing a native dialog and again after confirmation. Only supported document formats can open in the default app. Other files can be located in Finder, File Explorer or the Linux file manager. Linux opens the parent directory if the file manager cannot select an item. The download arrow saves a separate copy.
 
-## Socket Bridge
+The full-size macOS WebView identifies its left-hand window controls with the `nanobot-window/overlay-left` user-agent token. It is a layout hint, not a credential. Only the local top-level page can hand a press on empty titlebar space back to AppKit, and only while that window holds a real left-button press. Dragging moves the window; double-clicking fills the current screen's available area or restores the previous frame, without entering full screen. Buttons stay in the WebView. Windows and regular browsers need neither hook.
 
-The engine listens on a per-user Unix socket under the app data directory. `/webui/bootstrap` returns `runtime_surface: "native"` and a WebSocket URL in the `nanobot-host://engine/...` scheme. WebUI never opens that URL directly in the browser runtime; it hands the URL to `window.nanobotHost.openSocket`.
+On Windows, a second launch can only open or quit the tray for the same
+edition, user and Windows session. This private command pipe is separate
+from the attach-only terminal service. The installer asks the installed
+tray executable to quit before it replaces any files.
 
-The native host then performs the WebSocket handshake against the Unix socket and forwards events over Electron IPC.
+Windows uses the `nanobot-window/overlay` layout. Desktop Window Manager
+owns the caption buttons; WebView2 leaves their rectangle uncovered.
+The host supplies `--window-controls-top` in CSS pixels at the current DPI
+and zoom. The WebUI places the entire toolbar below the buttons, including
+during startup. WebView2 handles dragging and
+double-clicking empty space. If the frame cannot be measured or styled, the
+standard Windows title bar remains available.
 
-## Host Security Boundary
+The shared WebUI can use the `nanobot-window/` token in the top-level window
+to omit the managed session's sign-out action. No token grants access.
+**Open in Browser** uses the browser's own user agent.
 
-The host bridge is intentionally narrower than a general Electron preload:
+## Process Contract
 
-- IPC calls are accepted only from renderer frames loaded from `nanobot-app://app/...`.
-- `openSocket` accepts only `nanobot-host://engine/...` URLs.
-- External navigation is denied in the app window; safe web links are opened by the operating system.
-- Native WebUI responses carry a restrictive Content Security Policy and `X-Content-Type-Options: nosniff`.
-- The renderer runs with `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`, and `webSecurity: true`.
-
-Security-sensitive tool behavior still belongs in nanobot core. The host protects the native app boundary; the engine protects file, network, and tool permissions.
-
-## Data Directory
-
-The host stores config, workspace, sessions, logs, and transient socket files under Electron's platform app data directory. In development on macOS this is usually:
+The tray uses these bundled nanobot commands:
 
 ```text
-~/Library/Application Support/@nanobot/desktop/
+nanobot onboard --config <path> --workspace <path>
+nanobot gateway --background --port <port> --config <path>
+nanobot gateway status|stop --config <path>
 ```
 
-Packaged builds use the packaged app name.
+The background gateway serves the bundled WebUI on the configured WebSocket
+listener. The desktop host does not invoke the interactive `nanobot webui`
+launcher, which no longer owns persistent gateway lifecycle.
 
-The app bundle is replaceable. User data is not stored in the bundle.
+The selected nanobot commit must support those commands. The gateway status must
+identify one health port (`Port: N` or `Health Endpoint (N): …`). Build-time and
+packaged runtime checks enforce the contract before release; Windows additionally
+verifies its staged runtime before it becomes active.
+
+A reported `WebUI Endpoint (N)` must also match, but it does not identify
+the gateway by itself. All three hosts use the same endpoint and credential
+snapshot for readiness and handoff. A change to either requires another
+attempt; unrelated profile edits do not. Linux also requires one PID and
+rechecks both listener owners before loading the WebUI, including after a
+beta rollback to the same runtime.
+
+## Security Contract
+
+- Accepted hosts are `127.0.0.1`, `::1`, and `localhost` only.
+- Keep the profile directory separate and use an ordinary, unshared config file.
+  A linked config must not select another installation for startup or shutdown.
+  If an owned gateway's config disappears, restore it before retrying the stop.
+  These checks do not restrict the workspace selected in the config.
+- WebSocket token authentication is always enabled.
+- Windows factory install and repair verify the bundled archive and run uv
+  offline against its local Python mirror and wheels. macOS does not access
+  a package index at launch. Manual beta builds still need network access.
+- Child processes prepend the private platform runtime to `PATH`; macOS
+  uses its signed bundled virtual environment in place.
+- Downloaded build tools are pinned and checksum-verified.
+- Windows releases require Authenticode signatures for the tray executable,
+  uninstaller, and installer.
+- macOS releases require hardened-runtime Developer ID signing, notarization,
+  and stapling. Local ad-hoc builds are for testing only.
+
+See [terminal access](terminal-access.md) for the IPC, identity, credential and
+client-lifetime contract. Browser handoff does not enable native window chrome.

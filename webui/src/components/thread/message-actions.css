@@ -3,15 +3,12 @@
   --message-block-action-width: 1.75rem;
   --message-column-margin: calc((100% - var(--content-column-width)) / 2);
   --message-actions-width: calc(3 * var(--message-block-action-width));
-  padding-left: max(calc(var(--message-actions-width) + 0.75rem), var(--message-column-margin));
-  padding-right: max(calc(2 * var(--message-block-action-width) + 0.75rem), var(--message-column-margin));
+  padding-inline: max(calc(var(--message-actions-width) + 0.75rem), var(--message-column-margin));
 }
-
-/* Keep the prompt navigator and the answer actions in separate hit areas. */
 
 @container thread-viewport (width > 59rem) {
   .thread-message-row {
-    padding-left: max(8.25rem, var(--message-column-margin));
+    padding-inline: max(8.25rem, var(--message-column-margin));
   }
 }
 
@@ -23,27 +20,31 @@
   align-items: center;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 120ms ease-out;
+  transition:
+    opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .message-side-actions[data-side="right"] {
-  left: calc(100% + 0.25rem);
+  inset-inline-start: calc(100% + 0.25rem);
+  transform: translateX(4px);
 }
 
 .message-side-actions[data-side="left"] {
-  right: calc(100% + 0.25rem);
+  inset-inline-end: calc(100% + 0.25rem);
   width: max-content;
   max-width: calc(var(--message-actions-width) + 0.5rem);
+  transform: translateX(-4px);
 }
 
 @container thread-viewport (width > 59rem) {
   .message-side-actions[data-side="left"] {
-    /* Leave the prompt rail and the gap before the reply clear. */
     max-width: max(calc(var(--message-actions-width) + 0.25rem), calc((100cqw - var(--content-column-width)) / 2 - 4.25rem));
   }
 }
 
-[data-user-text-bubble] > .message-side-actions {
+[data-user-text-bubble] > .message-side-actions,
+[data-user-text-bubble] > .user-message-sending-indicator {
   --message-text-inset: 0.5rem;
 }
 
@@ -52,27 +53,18 @@
 .message-side-actions:has(:focus-visible) {
   pointer-events: auto;
   opacity: 1;
-}
-
-[data-block-context-rail] {
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 120ms ease-out;
-}
-
-[data-context-block-active] [data-block-context-rail],
-[data-block-context-rail][data-block-context-expanded] {
-  pointer-events: auto;
-  opacity: 1;
+  transform: translateX(0);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .message-side-actions {
     transition: none;
+    transform: none;
   }
 
-  [data-block-context-rail] {
-    transition: none;
+  .message-side-actions[data-side="right"],
+  .message-side-actions[data-side="left"] {
+    transform: none;
   }
 }
 
@@ -80,18 +72,18 @@
 
   .thread-message-row {
     --message-block-control-size: 2.75rem;
-    --message-block-action-width: 2rem;
+    --message-block-action-width: 2.75rem;
   }
 }
 
 @media (max-width: 767px), (hover: none) {
   .thread-message-row {
-    padding-inline: max(1rem, var(--message-column-margin));
+    padding-inline: max(var(--page-gutter, 0.75rem), var(--message-column-margin));
   }
 }
 
 [data-compact-message-actions] .thread-message-row {
-  padding-inline: max(1rem, var(--message-column-margin));
+  padding-inline: max(var(--page-gutter, 0.75rem), var(--message-column-margin));
 }
 
 [data-message-mobile-actions],
@@ -100,13 +92,27 @@
   --message-block-action-width: 2.75rem;
 }
 
-/* The browser still owns the range, clipboard and selection handles. */
+@media (forced-colors: none) and (not (prefers-contrast: more)) {
+  [data-search-hit-id] > [tabindex="-1"]:focus-visible { outline: none; }
+}
+
 @media (forced-colors: none) {
-  [data-selection-ink-host] { position: relative; }
-  [data-selection-ink-host]::selection,
-  [data-selection-ink-host] *::selection { background-color: transparent; }
+  [data-assistant-selectable] { --draft-quote-color: rgb(255 136 32 / 24%); }
+  ::highlight(draft-quote) { background-color: var(--draft-quote-color); }
+  .selection-ink[data-ink="quote"] { fill: var(--draft-quote-color); z-index: -1; }
+  .selection-ink[data-ink="search"] { fill: rgb(250 204 21 / 42%); mix-blend-mode: multiply; }
+  .dark [data-ink="search"] { fill: rgb(253 224 71 / 32%); mix-blend-mode: normal; }
+  [data-assistant-selectable] :has(> .selection-ink) { position: relative; isolation: isolate; }
+  /* Inherit the ink override. A universal descendant after :has() invalidates
+     unrelated threads whenever streaming Markdown inserts a node. */
+  [data-assistant-selectable] :has(> [data-ink="selection"]) { --assistant-selection-bg: transparent; }
 }
 
 @media (forced-colors: active) {
-  .selection-ink { display: none; }
+  .selection-ink:not([data-ink="search"]) { display: none; }
+  .selection-ink[data-ink="search"] { fill: Highlight; fill-opacity: 0.4; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-ink="search"] { @apply animate-out fade-out-0 duration-500 ease-linear fill-mode-forwards; animation-delay: 2.5s; }
 }

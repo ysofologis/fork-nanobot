@@ -2,46 +2,57 @@ import { useEffect, useState, type ComponentPropsWithRef, type RefObject } from 
 import { useTranslation } from "react-i18next";
 import { flushSync } from "react-dom";
 import type { KeyboardEvent, MouseEventHandler } from "react";
+import { AnimatePresence, m } from "motion/react";
 import { Search, X } from "@/icons";
 import { SearchInput } from "@/components/ui/input";
+import { MOTION_SPRINGS } from "@/components/ui/motion-presets";
+import { useMotionAllowed } from "@/components/ui/motion-primitives";
 import { cn } from "@/lib/utils";
+
+function clearMotion(scale: number) {
+  const hidden = { opacity: 0, scale };
+  return { initial: hidden, animate: { opacity: 1, scale: 1 }, exit: hidden, transition: MOTION_SPRINGS.snappy };
+}
 
 export function IconSearchField({ inputRef, containerClassName, className, placeholder, onClear, clearLabel, ...props }: Omit<ComponentPropsWithRef<typeof SearchInput>, "ref"> & {
   placeholder: string; inputRef?: ComponentPropsWithRef<typeof SearchInput>["ref"]; containerClassName?: string;
   onClear?: MouseEventHandler<HTMLButtonElement>; clearLabel?: string;
 }) {
   const { t } = useTranslation();
-  const clearName = clearLabel ?? t("common.clearSearch");
+  const motionAllowed = useMotionAllowed();
   const showClear = Boolean(onClear && props.value);
+  const clearButtonClass = "icon-action pointer-events-auto relative inline-flex h-8 w-8 min-w-8 items-center justify-center rounded-full text-muted-foreground transition-[color,background-color,scale] duration-150 motion-reduce:transition-none hover:bg-muted/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:left-1/2 [@media(pointer:coarse)]:after:top-1/2 [@media(pointer:coarse)]:after:size-12 [@media(pointer:coarse)]:after:-translate-x-1/2 [@media(pointer:coarse)]:after:-translate-y-1/2 [@media(pointer:coarse)]:after:content-['']";
+  const clear = {
+    type: "button" as const,
+    "aria-label": clearLabel ?? t("common.clearSearch"),
+    onClick: onClear,
+    className: clearButtonClass,
+    children: <X aria-hidden className="h-3.5 w-3.5" />,
+  };
   return <div className={cn("relative min-w-0 flex-1", containerClassName)}>
-    <Search aria-hidden className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+    <Search aria-hidden className="pointer-events-none absolute start-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
     <SearchInput ref={inputRef} aria-label={placeholder} placeholder={placeholder} {...props} className={cn("ps-9", onClear && "pe-9", className)} />
-    {showClear ? (
-      <button
-        type="button"
-        aria-label={clearName}
-        onClick={onClear}
-        className="absolute end-0.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:left-1/2 [@media(pointer:coarse)]:after:top-1/2 [@media(pointer:coarse)]:after:size-12 [@media(pointer:coarse)]:after:-translate-x-1/2 [@media(pointer:coarse)]:after:-translate-y-1/2 [@media(pointer:coarse)]:after:content-['']"
-      >
-        <X aria-hidden className="h-3.5 w-3.5" />
-      </button>
-    ) : null}
+    <div className="pointer-events-none absolute end-0.5 top-1/2 flex -translate-y-1/2 items-center">
+      {motionAllowed ? (
+        <AnimatePresence initial={false}>
+          {showClear && <m.button key="clear" {...clear} {...clearMotion(0.72)} />}
+        </AnimatePresence>
+      ) : showClear && <button {...clear} />}
+    </div>
   </div>;
 }
 
-/** Keep the controlled field immediate, but never filter intermediate IME text. */
-export function useSettledSearch(value: string) {
+export function useSettledSearch(value: string, delayMs = 250) {
   const [settled, setSettled] = useState(value);
   const [composing, setComposing] = useState(false);
   useEffect(() => {
     if (composing) return;
     if (!value) { setSettled(""); return; }
-    const timer = window.setTimeout(() => setSettled(value), 250);
+    const timer = window.setTimeout(() => setSettled(value), delayMs);
     return () => window.clearTimeout(timer);
-  }, [value, composing]);
+  }, [value, composing, delayMs]);
   const query = !composing && !value ? "" : settled;
   return { query, pending: composing || value !== query, inputProps: {
-    // Explicit keyboard navigation commits the draft before the list handles the key.
     onKeyDownCapture: (event: KeyboardEvent<HTMLInputElement>) => {
       if (!composing && !event.nativeEvent.isComposing && value !== query && ["Enter", "ArrowDown", "ArrowUp", "Tab"].includes(event.key)) {
         flushSync(() => setSettled(value));
@@ -59,7 +70,6 @@ export function SearchSummary({ query, count, pending = false }: { query: string
   </span>;
 }
 
-/** Literal matches only: never rewrite the source text, identifiers or their casing. */
 export function SearchMark({ text, query }: { text: string; query: string | readonly string[] }) {
   const terms = (typeof query === "string" ? [query] : query).map(term => term.trim()).filter(Boolean);
   if (!terms.length) return <>{text}</>;
@@ -72,7 +82,10 @@ export function ClearSearch({ onClick, icon = false, label, tabIndex }: { onClic
   const { t } = useTranslation();
   const name = label ?? t("common.clearSearch");
   return <button type="button" aria-label={icon ? name : undefined} tabIndex={tabIndex}
-    onClick={onClick} className={`inline-flex min-h-11 shrink-0 items-center justify-center rounded-md text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-12 ${icon ? "w-11 hover:bg-muted [@media(pointer:coarse)]:w-12" : "px-2 underline underline-offset-4"}`}>
+    onClick={onClick} className={cn(
+      "inline-flex min-h-11 shrink-0 items-center justify-center rounded-md text-foreground transition-[color,background-color,scale] duration-150 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-12",
+      icon ? "icon-action w-11 hover:bg-muted [@media(pointer:coarse)]:w-12" : "px-2 underline underline-offset-4",
+    )}>
     {icon ? <X aria-hidden className="h-4 w-4" /> : name}
   </button>;
 }
@@ -80,10 +93,16 @@ export function ClearSearch({ onClick, icon = false, label, tabIndex }: { onClic
 export function DialogSearchRow({ inputRef, label, onClear, hasResults, placeholder = label, ...props }: Omit<ComponentPropsWithRef<"input">, "ref"> & {
   inputRef: RefObject<HTMLInputElement>; label: string; onClear: MouseEventHandler<HTMLButtonElement>; hasResults: boolean;
 }) {
-  return <div className="session-search-input flex h-[52px] shrink-0 items-center gap-3 border-b border-border/45 px-4 dark:border-white/[0.07]">
-    <Search aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground/70" />
+  const motionAllowed = useMotionAllowed();
+  const clear = props.value ? <ClearSearch icon tabIndex={hasResults ? -1 : undefined} onClick={onClear} /> : null;
+  return <div className="session-search-input flex h-[52px] shrink-0 items-center gap-3 rounded-t-[inherit] border-b border-border/45 px-4 dark:border-white/[0.07]">
+    <Search aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
     <input {...props} ref={inputRef} aria-label={label} placeholder={placeholder}
-      className="touch-text-input h-full min-w-0 flex-1 bg-transparent text-reading text-foreground placeholder:text-foreground focus:[outline:0] forced-colors:focus-visible:[outline:auto]" />
-    {props.value ? <ClearSearch icon tabIndex={hasResults ? -1 : undefined} onClick={onClear} /> : null}
+      className="touch-text-input h-full min-w-0 flex-1 bg-transparent text-reading text-foreground placeholder:text-foreground/70 placeholder:opacity-100 dark:placeholder:text-foreground/85 focus:[outline:0] forced-colors:focus:[outline:auto]" />
+    {motionAllowed ? (
+      <AnimatePresence initial={false}>
+        {clear && <m.span key="clear" className="inline-flex shrink-0" {...clearMotion(0.75)}>{clear}</m.span>}
+      </AnimatePresence>
+    ) : clear}
   </div>;
 }

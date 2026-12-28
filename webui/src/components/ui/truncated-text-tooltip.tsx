@@ -1,31 +1,55 @@
 import * as React from "react";
+import { onFontsReady } from "@/lib/fonts-ready";
+import { HoverHint } from "./hover-hint";
 
-import { HoverHint } from "@/components/ui/hover-hint";
-import { cn } from "@/lib/utils";
-
-/** Anchor the hint to the focusable control, even when its labels truncate independently. */
-export function TruncatedLabelsHint({ children }: { children: React.ReactElement }) {
-  const ref = React.useRef<HTMLButtonElement>(null);
-  const [content, setContent] = React.useState("");
-  React.useLayoutEffect(() => {
-    const trigger = ref.current;
-    if (!trigger) return;
-    const labels = trigger.matches(".truncate") ? [trigger] : Array.from(trigger.querySelectorAll<HTMLElement>(".truncate"));
-    const measure = () => setContent(labels.filter(label => label.scrollWidth > label.clientWidth)
-      .map(label => label.textContent).join("\n"));
-    measure();
-    const observer = new ResizeObserver(measure);
-    labels.forEach(label => observer.observe(label));
-    let mounted = true;
-    void document.fonts.ready.then(() => { if (mounted) measure(); });
-    return () => { mounted = false; observer.disconnect(); };
-  }, [children]);
-
-  return <HoverHint triggerRef={ref} content={content} enabled={Boolean(content)}>{children}</HoverHint>;
+function labels(trigger: HTMLElement | null) {
+  if (!trigger) return [];
+  return trigger.matches(".truncate") ? [trigger] : [...trigger.querySelectorAll<HTMLElement>(".truncate")];
 }
 
-export function TruncatedTextTooltip({ text, className, ...props }: {
-  text: string;
-} & Omit<React.ComponentPropsWithoutRef<"span">, "children" | "title">) {
-  return <TruncatedLabelsHint><span {...props} className={cn("min-w-0 truncate", className)}>{text}</span></TruncatedLabelsHint>;
+function clippedText(trigger: HTMLElement | null) {
+  return labels(trigger).filter(label => label.scrollWidth > label.clientWidth && label.textContent)
+    .map(label => label.textContent).join("\n");
+}
+
+// Keep measurement subscriptions inside the open bubble, not on every idle row.
+function TruncatedLabelsContent({ triggerRef, source, suppress }: {
+  triggerRef: React.RefObject<HTMLElement>;
+  source: React.ReactElement;
+  suppress: (empty: boolean) => void;
+}) {
+  const [content, setContent] = React.useState(() => clippedText(triggerRef.current));
+  React.useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const measure = () => {
+      const next = clippedText(trigger);
+      setContent(next);
+      if (!next) suppress(true);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const label of labels(trigger)) observer.observe(label);
+    const stopFonts = onFontsReady(measure);
+    return () => {
+      stopFonts();
+      observer.disconnect();
+    };
+  }, [triggerRef, source, suppress]);
+  return <>{content}</>;
+}
+
+export function TruncatedLabelsHint({ children }: { children: React.ReactElement }) {
+  const ref = React.useRef<HTMLButtonElement>(null);
+  const [suppressed, setSuppressed] = React.useState(false);
+  React.useEffect(() => {
+    if (suppressed) setSuppressed(false);
+  }, [suppressed]);
+  const shouldOpen = React.useCallback(() => !!clippedText(ref.current), []);
+  return (
+    <HoverHint triggerRef={ref} enabled={!suppressed} shouldOpen={shouldOpen}
+      content={<TruncatedLabelsContent triggerRef={ref} source={children} suppress={setSuppressed} />}>
+      {children}
+    </HoverHint>
+  );
 }

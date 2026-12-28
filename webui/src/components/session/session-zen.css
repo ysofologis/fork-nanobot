@@ -1,4 +1,15 @@
-/* Tactile completion circle pop. */
+@keyframes zen-recovery-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.18);
+  }
+}
+
 @keyframes zen-done-pop {
   0% {
     transform: scale(0.88);
@@ -15,7 +26,6 @@
   animation: zen-done-pop 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Soft view transition between Open / Tidy / Done. */
 @keyframes zen-tab-enter {
   from {
     opacity: 0.65;
@@ -31,8 +41,6 @@
   animation: zen-tab-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Fallback surface entrance when View Transitions are unavailable or after lazy chunk mount. */
-/* Calm in-page Settings section switch (only triggered when changing sections inside Settings). */
 @keyframes zen-settings-section-in {
   from {
     opacity: 0.35;
@@ -48,7 +56,6 @@
   animation: zen-settings-section-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Clean hidden scrollbar for horizontal project tab rails and floating menus. */
 .zen-no-scrollbar {
   scrollbar-width: none !important;
   -ms-overflow-style: none !important;
@@ -60,7 +67,6 @@
   height: 0 !important;
 }
 
-/* Dynamic edge fades so overflowing horizontal tab rails never hard-clip mid-glyph. */
 .zen-scroll-fade-right {
   -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 26px), transparent 100%);
   mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 26px), transparent 100%);
@@ -74,7 +80,6 @@
   mask-image: linear-gradient(to right, transparent 0, #000 26px, #000 calc(100% - 26px), transparent 100%);
 }
 
-/* Monochrome tactile feedback when a session joins or creates a workspace group. */
 @keyframes zen-group-receive {
   0% {
     background-color: hsl(var(--foreground) / 0.085);
@@ -157,7 +162,6 @@
   }
 }
 
-/* Keep the editor on the label's baseline and reserve room for Save and Cancel. */
 .session-crumb-detail[data-edit-title] {
   display: inline-grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -176,7 +180,7 @@
   font-weight: 500;
 }
 .session-crumb-detail[data-edit-title] > div:last-child { grid-area: 1 / 2; }
-.session-crumb-detail[data-edit-title]:has(input:focus-visible) { outline: 1px solid hsl(var(--foreground) / .34); }
+:where(:root:not([data-focus-modality="pointer"])) .session-crumb-detail[data-edit-title]:has(input:focus-visible) { outline: 1px solid hsl(var(--foreground) / .34); }
 .session-crumb-detail[data-edit-title] input {
   font: inherit;
   font-weight: 500;
@@ -186,38 +190,6 @@
   outline: none;
   box-shadow: none;
 }
-@media (forced-colors: active) {
+@media (prefers-contrast: more), (forced-colors: active) {
   .session-crumb-detail[data-edit-title]:focus-within { outline: 2px solid Highlight; }
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .session-crumb-region .session-crumb-detail {
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 120ms ease-in 200ms;
-  }
-
-  .session-crumb-region:hover,
-  .session-crumb-region:is(:has(:focus-visible), [data-menu-open]) {
-    pointer-events: auto;
-  }
-
-  .session-crumb-region:hover .session-crumb-detail {
-    opacity: 1;
-    pointer-events: auto;
-    transition: opacity 150ms ease-out 80ms;
-  }
-
-  .session-crumb-region:is(:has(:focus-visible), [data-menu-open]) .session-crumb-detail {
-    opacity: 1;
-    pointer-events: auto;
-    transition: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .session-crumb-region .session-crumb-detail,
-  .session-crumb-region:hover .session-crumb-detail {
-    transition: none;
-  }
 }
