@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import {
   NanobotClient,
-  GatewayConnectionError,
+  applySidebarState,
   connectionEndpoint,
   fetchAvailableSkills,
   fetchGatewayConnection,
@@ -10,14 +10,15 @@ import {
   fetchHistory,
   fetchMentionCandidates,
   fetchRuntimeControls,
+  fetchSessionCatalog,
   fetchSessionContext,
-  fetchSessions,
   fetchSlashCommands,
-  sanitizeConnectionFailure,
   type ConnectionStatus,
   type ConnectionStatusInfo,
   type InboundEvent,
 } from "."
+import { fetchSessions } from "./api"
+import { GatewayConnectionError, sanitizeConnectionFailure } from "./connection"
 
 class FakeSocket {
   static readonly OPEN = 1
@@ -153,7 +154,6 @@ describe("Desktop attach-only protocol", () => {
 
 describe("gateway protocol", () => {
   test("bootstraps credentials, classifies health, rejects malformed bootstrap, and retries 401 once", async () => {
-    // Bootstraps fresh websocket and API credentials
     {
       const original = globalThis.fetch
       let headers: Headers | undefined
@@ -184,7 +184,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Classifies gateway health without sending credentials
     {
       const original = globalThis.fetch
       const requests: Array<{ url: string; headers: Headers }> = []
@@ -220,7 +219,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Rejects malformed bootstrap responses without retrying
     {
       const original = globalThis.fetch
       globalThis.fetch = (() => Promise.resolve(new Response("not json"))) as unknown as typeof fetch
@@ -240,7 +238,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Retries an API request only once after reauthentication
     {
       const original = globalThis.fetch
       const authorizations: Array<string | null> = []
@@ -272,7 +269,6 @@ describe("gateway protocol", () => {
   })
 
   test("waits for bootstrap, retries startup, escalates/recovers outages, sanitizes errors, and stops on permanent rejection", async () => {
-    // Waits for bootstrap before opening websocket
     {
       const original = globalThis.WebSocket
       let resolveConnection: ((value: {
@@ -322,7 +318,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Retries bootstrap while local gateway starts
     {
       const original = globalThis.WebSocket
       let attempts = 0
@@ -362,7 +357,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Escalates refused bootstrap with safe endpoint and retry diagnostics
     {
       const original = globalThis.fetch
       const bootstrapUrl = "http://bootstrap-user:bootstrap-pass@127.0.0.1:8769"
@@ -423,7 +417,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Recovers after sustained bootstrap failures without hiding the outage
     {
       const original = globalThis.WebSocket
       const sockets: FakeSocket[] = []
@@ -477,7 +470,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Sanitizes arbitrary connection errors and authenticated URLs
     {
       const authenticated = "wss://user:password@127.0.0.1:8769/ws"
         + "?token=socket-secret&api_token=api-secret"
@@ -492,7 +484,6 @@ describe("gateway protocol", () => {
       expect(sanitizeConnectionFailure(unknown)).not.toContain("socket-secret")
     }
 
-    // Reports permanent bootstrap rejection without retrying
     {
       let attempts = 0
       const statuses: string[] = []
@@ -514,7 +505,6 @@ describe("gateway protocol", () => {
   })
 
   test("exchanges lifecycle envelopes, launches workspace-scoped chats, reattaches on disconnect, and runs recovery mutations", async () => {
-    // Delivers lifecycle frames with media metadata
     {
       const original = globalThis.WebSocket
       let socket: FakeSocket | undefined
@@ -573,7 +563,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Attaches and sends turns through the gateway envelope
     {
       const original = globalThis.WebSocket
       let socket: FakeSocket | undefined
@@ -662,7 +651,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Starts fresh chat in launch workspace and preserves it across ready replay
     {
       const original = globalThis.WebSocket
       let socket: FakeSocket | undefined
@@ -694,7 +682,6 @@ describe("gateway protocol", () => {
         socket.emit("message", {
           data: JSON.stringify({ event: "attached", chat_id: "draft-chat" }),
         })
-        // A gateway restart re-sends ready while the TUI keeps the draft chat alive.
         socket.emit("message", {
           data: JSON.stringify({ event: "ready", chat_id: "", client_id: "client" }),
         })
@@ -724,7 +711,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Reattaches the same generated chat after transient disconnect
     {
       const original = globalThis.WebSocket
       const sockets: FakeSocket[] = []
@@ -783,7 +769,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Sends stale-safe recovery mutations and validates responses
     {
       const original = globalThis.WebSocket
       let socket: FakeSocket | undefined
@@ -871,7 +856,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Malformed general gateway events
     withSocket((socket, events, statuses) => {
       socket.emit("message", { data: "[]" })
       socket.emit("message", { data: JSON.stringify({ event: "delta", chat_id: "one" }) })
@@ -939,7 +923,52 @@ describe("gateway protocol", () => {
       })
     })
 
-    // Compaction phases and malformed compaction frames
+    withSocket((socket, events, statuses) => {
+      socket.emit("message", { data: JSON.stringify({ event: "sessions_changed" }) })
+      socket.emit("message", {
+        data: JSON.stringify({
+          event: "sidebar_state_updated",
+          state: {
+            schema_version: 1,
+            pinned_keys: ["websocket:one"],
+            title_overrides: { "websocket:one": "Pinned chat" },
+            updated_at: "2026-08-13T10:00:00Z",
+          },
+        }),
+      })
+      for (const invalidState of [
+        undefined,
+        null,
+        "bad",
+        [],
+        { pinned_keys: "not-an-array" },
+        { pinned_keys: [42] },
+        { title_overrides: [] },
+        { title_overrides: { "websocket:one": 42 } },
+        { updated_at: 42 },
+      ]) {
+        socket.emit("message", {
+          data: JSON.stringify({
+            event: "sidebar_state_updated",
+            ...(invalidState === undefined ? {} : { state: invalidState }),
+          }),
+        })
+      }
+      expect(events).toEqual([
+        { event: "sessions_changed" },
+        {
+          event: "sidebar_state_updated",
+          state: {
+            schema_version: 1,
+            pinned_keys: ["websocket:one"],
+            title_overrides: { "websocket:one": "Pinned chat" },
+            updated_at: "2026-08-13T10:00:00Z",
+          },
+        },
+      ])
+      expect(statuses.filter((status) => status.includes("invalid event"))).toHaveLength(9)
+    })
+
     withSocket((socket, events, statuses) => {
       const base = { event: "context_compaction", chat_id: "chat", compaction_id: "compact-1" }
       for (const phase of ["started", "succeeded", "failed", "cancelled"]) {
@@ -961,7 +990,6 @@ describe("gateway protocol", () => {
       expect(statuses.filter((status) => status.includes("invalid event"))).toHaveLength(5)
     })
 
-    // Nested unified diff payloads
     withSocket((socket, events, statuses) => {
       socket.emit("message", { data: JSON.stringify({
         event: "file_edit",
@@ -987,7 +1015,6 @@ describe("gateway protocol", () => {
       expect(statuses).toContain("error:gateway sent an invalid event")
     })
 
-    // Structured retry and failed turn events
     withSocket((socket, events, statuses) => {
       socket.emit("message", { data: JSON.stringify({
         event: "retry_status",
@@ -1057,7 +1084,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Runtime model and access controls (both available and workspace controls 404)
     await withFetch((async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith("/api/settings")) return new Response(JSON.stringify({
@@ -1087,7 +1113,6 @@ describe("gateway protocol", () => {
       })
     })
 
-    // Canonical history pagination
     {
       let requested = ""
       await withFetch(((input: string | URL | Request) => {
@@ -1106,13 +1131,12 @@ describe("gateway protocol", () => {
             { role: "user", content: "hello", turnId: "turn-1", editSourceId: "user:turn-1" },
             { role: "assistant", content: "hi", forkIndex: 1 },
           ],
-          hasMoreBefore: true, beforeCursor: "older-1", userMessageOffset: 0,
+          hasMoreBefore: true, beforeCursor: "older-1",
         })
         expect(requested).toContain("before=newer-page")
       })
     }
 
-    // Compaction history as activity rows
     await withFetch(Object.assign(async () => Response.json({
       schemaVersion: 3, projection: "events",
       events: ["started", "succeeded", "failed", "cancelled"].map((phase) => ({
@@ -1127,7 +1151,6 @@ describe("gateway protocol", () => {
       )
     })
 
-    // Explainable session context projection
     await withFetch((() => Promise.resolve(new Response(JSON.stringify({
       total_messages: 24,
       archived_messages: 16,
@@ -1152,14 +1175,10 @@ describe("gateway protocol", () => {
       },
     })))) as unknown as typeof fetch, async () => {
       expect(await fetchSessionContext("http://nanobot.test", "secret", "chat")).toEqual({
-        totalMessages: 24,
         archivedMessages: 16,
         replayMessages: 10,
-        estimatedReplayTokens: 2048,
-        estimatedSummaryTokens: 128,
         estimatedSessionTokens: 2176,
         archivedSummary: "Older work was compacted.",
-        archivedSummaryAt: "2026-08-13T10:00:00Z",
         lastUsage: {
           prompt_tokens: 1200,
           completion_tokens: 80,
@@ -1176,7 +1195,6 @@ describe("gateway protocol", () => {
       })
     })
 
-    // Slash command catalog and dropping unknown lifecycle metadata
     {
       let authorization = ""
       await withFetch(((_: string | URL | Request, init?: RequestInit) => {
@@ -1218,7 +1236,6 @@ describe("gateway protocol", () => {
       })
     }
 
-    // Only enabled and available skills
     {
       let authorization = ""
       await withFetch(((_: string | URL | Request, init?: RequestInit) => {
@@ -1255,7 +1272,6 @@ describe("gateway protocol", () => {
         expect(await fetchAvailableSkills("http://nanobot.test", "secret")).toEqual([{
           name: "verify",
           description: "Verify public behavior",
-          source: "builtin",
         }])
         expect(authorization).toBe("Bearer secret")
       })
@@ -1273,7 +1289,6 @@ describe("gateway protocol", () => {
       }
     }
 
-    // Loads and normalizes WebUI sessions
     await withFetch(((input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith("/api/webui/sidebar-state")) {
@@ -1306,7 +1321,6 @@ describe("gateway protocol", () => {
         chatId: "chat-1",
         title: "Pinned release",
         preview: "Prepare the release",
-        createdAt: "2026-08-12T10:00:00Z",
         updatedAt: "2026-08-13T10:00:00Z",
         runStartedAt: 123,
         modelPreset: "Deep Research",
@@ -1315,7 +1329,6 @@ describe("gateway protocol", () => {
       }])
     })
 
-    // Combines installed tools and saved sessions in one mention namespace
     await withFetch(((input: string | URL | Request) => {
       const url = String(input)
       if (url.includes("cli-apps")) {
@@ -1372,7 +1385,6 @@ describe("gateway protocol", () => {
       ])
     })
 
-    // Reserves canonical session names across tools, renames, and list reordering
     {
       let renamed = false
       const sessions = [
@@ -1413,7 +1425,6 @@ describe("gateway protocol", () => {
       })
     }
 
-    // Keeps sessions navigable without inventing handles for missing or malformed API identities
     await withFetch(((input: string | URL | Request) => Promise.resolve(Response.json(
       String(input).endsWith("/api/sessions") ? {
         sessions: [
@@ -1431,6 +1442,58 @@ describe("gateway protocol", () => {
       ])
       expect(await fetchMentionCandidates("http://nanobot.test", "secret")).toEqual([])
     })
+
+    {
+      const calls: string[] = []
+      await withFetch(((input: string | URL | Request) => {
+        const url = String(input)
+        calls.push(url)
+        if (url.endsWith("/api/webui/sidebar-state")) {
+          return Promise.resolve(Response.json({
+            pinned_keys: ["websocket:one"],
+            title_overrides: { "websocket:one": "Overridden title" },
+          }))
+        }
+        return Promise.resolve(Response.json({
+          sessions: [
+            { key: "websocket:one", title: "Original title", preview: "First" },
+            { key: "websocket:two", title: "Second title", preview: "Second" },
+          ],
+        }))
+      }) as typeof fetch, async () => {
+        const initial = await fetchSessionCatalog("http://nanobot.test", "secret")
+        expect(calls).toEqual([
+          "http://nanobot.test/api/sessions",
+          "http://nanobot.test/api/webui/sidebar-state",
+        ])
+        expect(initial.sessions.map((s) => [s.key, s.title, s.pinned])).toEqual([
+          ["websocket:one", "Overridden title", true],
+          ["websocket:two", "Second title", false],
+        ])
+
+        calls.length = 0
+        const refreshed = await fetchSessionCatalog(
+          "http://nanobot.test",
+          "secret",
+          undefined,
+          initial.sidebarState ?? undefined,
+        )
+        expect(calls).toEqual(["http://nanobot.test/api/sessions"])
+        expect(refreshed.sessions.map((s) => [s.key, s.title, s.pinned])).toEqual([
+          ["websocket:one", "Overridden title", true],
+          ["websocket:two", "Second title", false],
+        ])
+
+        const cleared = applySidebarState(refreshed.sessions, refreshed.baseTitles, {
+          pinned_keys: ["websocket:two"],
+          title_overrides: {},
+        })
+        expect(cleared.map((s) => [s.key, s.title, s.pinned])).toEqual([
+          ["websocket:one", "Original title", false],
+          ["websocket:two", "Second title", true],
+        ])
+      })
+    }
   })
 })
 
@@ -1472,6 +1535,65 @@ test("uploads clipboard bytes over HTTP, sends only a reference, and awaits acce
   } finally {
     client.close()
     globalThis.fetch = originalFetch
+    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: originalSocket })
+  }
+})
+
+test("NanobotClient.requestMutation correlates tui-* requests, formats HTTP errors, and isolates chat events", async () => {
+  const originalSocket = globalThis.WebSocket
+  let socket: FakeSocket | undefined
+  const inbound: InboundEvent[] = []
+  Object.defineProperty(globalThis, "WebSocket", {
+    configurable: true,
+    value: class extends FakeSocket { constructor() { super(); socket = this } },
+  })
+  const client = new NanobotClient({
+    url: "ws://127.0.0.1:1234/ws?token=one-shot",
+    chatId: "chat",
+    reconnect: false,
+    onStatus() {},
+    onEvent(event) { inbound.push(event) },
+  })
+  try {
+    client.connect()
+    if (!socket) throw new Error("no socket")
+    socket.emit("message", { data: JSON.stringify({ event: "ready", chat_id: "chat", client_id: "test" }) })
+
+    const mutations = () => socket!.sent.map((frame) => JSON.parse(frame)).filter((frame) => frame.type === "webui_request")
+
+    const okPromise = client.requestMutation<{ status: string }>("settings.model.probe", { preset_name: "sonnet" })
+    await waitUntil(() => mutations().length === 1)
+    const sentOk = mutations()[0]!
+    expect(sentOk.type).toBe("webui_request")
+    expect(sentOk.action).toBe("settings.model.probe")
+    expect(sentOk.payload).toEqual({ preset_name: "sonnet" })
+    expect(String(sentOk.request_id)).toMatch(/^tui-/)
+
+    socket.emit("message", {
+      data: JSON.stringify({
+        event: "webui_response",
+        request_id: sentOk.request_id,
+        ok: true,
+        result: { status: "ok" },
+      }),
+    })
+    expect(await okPromise).toEqual({ status: "ok" })
+
+    const errPromise = client.requestMutation("settings.provider.oauth_complete", { provider: "openai_codex" })
+    await waitUntil(() => mutations().length === 2)
+    const sentErr = mutations()[1]!
+    socket.emit("message", {
+      data: JSON.stringify({
+        event: "webui_response",
+        request_id: sentErr.request_id,
+        ok: false,
+        error: { status: 400, message: "Invalid callback URL" },
+      }),
+    })
+    await expect(errPromise).rejects.toThrow("HTTP 400: Invalid callback URL")
+    expect(inbound.some((e) => (e as { event?: string }).event === "webui_response")).toBe(false)
+  } finally {
+    client.close()
     Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: originalSocket })
   }
 })
